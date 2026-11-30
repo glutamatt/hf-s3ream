@@ -10,6 +10,10 @@ keywords = ["huggingface", "s3", "xet", "clone", "bucket"]
 categories = ["command-line-utilities"]
 publish = false
 
+[lib]
+name = "hf_s3ream"
+path = "src/lib.rs"
+
 [[bin]]
 name = "hf-s3ream"
 path = "src/main.rs"

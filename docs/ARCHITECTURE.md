@@ -143,6 +143,8 @@ Example: a Jobs flavor sold as 32 GB has a limit of 32,000,000,000 bytes (29.8 G
 | Path | What it holds |
 |---|---|
 | `src/main.rs` | The flags, and the choice of role: dry-run, planner, copier, single process. |
+| `src/lib.rs` | The library the binary is built on. Other tools that copy into buckets reuse the copier's pieces from it. |
+| `src/dest.rs` | The destination of a copy: `org/name` or `hf://buckets/org/name[/path]`. |
 | `src/reco.rs` | The plan from the dry-run: flavor, range size, fleet limit, timeout, cost (`DRYRUN_PLAN`). |
 | `src/sync.rs` | The copy itself: listing, reads, uploads, commits; and the planner: ranges, copier Jobs, attempts. |
 | `src/cas_uploader.rs` | The Xet upload pipeline for buckets (xet-core). |
