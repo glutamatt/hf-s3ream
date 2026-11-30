@@ -2205,7 +2205,9 @@ async fn upload_one_attempt(
         path: dest_path,
         xet_hash: xet_info.hash,
         mtime: mtime_ms,
+        mtime_nanos: None,
         content_type: None,
+        mode: None,
     });
 
     // Bytes were credited per-chunk while streaming (above); here we only mark

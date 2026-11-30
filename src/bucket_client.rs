@@ -41,8 +41,20 @@ pub enum BatchOp {
         xet_hash: String,
         /// Milliseconds since UNIX epoch.
         mtime: u64,
+        /// The nanoseconds within the millisecond of `mtime` (0 to 999,999).
+        /// None: the server keeps the millisecond only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mtime_nanos: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         content_type: Option<String>,
+        /// POSIX `st_mode`, as a decimal integer: the permission bits, and
+        /// optionally the file type of a regular file (`S_IFREG`) or a symlink
+        /// (`S_IFLNK`, whose content is the link target). Any other file type
+        /// makes the server refuse the whole request with a 400. None: no mode
+        /// (an `addFile` sets the whole state, so a mode stored before is
+        /// cleared).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
 }
 
@@ -370,8 +382,8 @@ impl<'a> Settlement<'a> {
 }
 
 /// One entry of a `/api/buckets/{id}/paths-info` response (same item shape as
-/// the `tree` listing). Only what --skip-existing compares is decoded; `size`
-/// is absent for directories.
+/// the `tree` listing). `size`, `xet_hash` and `mode` are absent for
+/// directories; `mode` is absent for a file stored without one.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PathInfo {
     #[serde(rename = "type")]
@@ -379,6 +391,11 @@ pub struct PathInfo {
     pub path: String,
     #[serde(default)]
     pub size: Option<u64>,
+    #[serde(default, rename = "xetHash")]
+    pub xet_hash: Option<String>,
+    /// POSIX `st_mode`, as a decimal integer.
+    #[serde(default)]
+    pub mode: Option<u32>,
 }
 
 /// Paths per `paths-info` request. The endpoint accepts up to 2000; 1000 is
@@ -579,6 +596,19 @@ impl BucketClient {
         path: &str,
         cursor: Option<&str>,
     ) -> Result<(Vec<(String, u64)>, Option<String>)> {
+        let (entries, next) = self.tree_page_entries(bucket, path, cursor).await?;
+        Ok((file_sizes(entries).collect(), next))
+    }
+
+    /// GET /api/buckets/{id}/tree/{path}?recursive=true&sort=path — one page of
+    /// the entries under `path`, as the server sends them (files and
+    /// directories, with their hash and mode), and the cursor of the next page.
+    pub async fn tree_page_entries(
+        &self,
+        bucket: &BucketRef,
+        path: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<PathInfo>, Option<String>)> {
         // The bucket root is `/tree` (`/tree/` redirects). Segments go through
         // the URL parser so a path with spaces or `%` is encoded once.
         let mut url = Url::parse(&format!(
@@ -621,7 +651,7 @@ impl BucketClient {
             .json::<Vec<PathInfo>>()
             .await
             .context("decode bucket tree page")?;
-        Ok((file_sizes(entries).collect(), next))
+        Ok((entries, next))
     }
 
     /// POST the ops as ndjson and return how many the server CONFIRMED. `Ok(n)`
@@ -688,8 +718,54 @@ mod tests {
             path: path.to_string(),
             xet_hash: "deadbeef".to_string(),
             mtime: 0,
+            mtime_nanos: None,
             content_type: None,
+            mode: None,
         }
+    }
+
+    #[test]
+    fn an_add_without_mode_or_nanos_is_the_same_line_as_before() {
+        let line = serde_json::to_string(&add("a/b.txt")).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"addFile","path":"a/b.txt","xetHash":"deadbeef","mtime":0}"#
+        );
+    }
+
+    #[test]
+    fn an_add_with_mode_and_nanos_sends_them_in_camel_case() {
+        let op = BatchOp::AddFile {
+            path: "bin/run.sh".to_string(),
+            xet_hash: "deadbeef".to_string(),
+            mtime: 1_758_014_505_000,
+            mtime_nanos: Some(123_456),
+            content_type: None,
+            mode: Some(0o100755),
+        };
+        assert_eq!(
+            serde_json::to_string(&op).unwrap(),
+            r#"{"type":"addFile","path":"bin/run.sh","xetHash":"deadbeef","mtime":1758014505000,"mtimeNanos":123456,"mode":33261}"#
+        );
+    }
+
+    #[test]
+    fn a_tree_entry_decodes_its_hash_and_mode() {
+        let entries: Vec<PathInfo> = serde_json::from_str(
+            r#"[{"type":"file","path":"bin/run.sh","size":12,"xetHash":"abc","mtime":"2026-11-30T00:00:00.000Z","mode":33261},
+                {"type":"directory","path":"bin"},
+                {"type":"file","path":"old.txt","size":3,"xetHash":"def"}]"#,
+        )
+        .unwrap();
+        assert_eq!(entries[0].xet_hash.as_deref(), Some("abc"));
+        assert_eq!(entries[0].mode, Some(0o100755));
+        assert_eq!(entries[1].size, None);
+        assert_eq!(entries[2].mode, None);
+        let sizes: Vec<_> = file_sizes(entries).collect();
+        assert_eq!(
+            sizes,
+            vec![("bin/run.sh".to_string(), 12), ("old.txt".to_string(), 3)]
+        );
     }
 
     /// `n` ops named `f0..fn`.
