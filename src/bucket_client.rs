@@ -396,6 +396,10 @@ pub struct PathInfo {
     /// POSIX `st_mode`, as a decimal integer.
     #[serde(default)]
     pub mode: Option<u32>,
+    /// The file's mtime as the server reports it: RFC 3339 in UTC, to the
+    /// millisecond (`2026-11-30T12:00:00.123Z`). Absent for directories.
+    #[serde(default)]
+    pub mtime: Option<String>,
 }
 
 /// Paths per `paths-info` request. The endpoint accepts up to 2000; 1000 is
@@ -425,14 +429,24 @@ fn file_sizes(entries: Vec<PathInfo>) -> impl Iterator<Item = (String, u64)> {
         .filter_map(|e| e.size.map(|size| (e.path, size)))
 }
 
+/// The `User-Agent` hf-s3ream sends to the Hub.
+pub const USER_AGENT: &str = concat!("hf-s3ream/", env!("CARGO_PKG_VERSION"));
+
 pub struct BucketClient {
     http: reqwest::Client,
     endpoint: String,
     token: String,
+    user_agent: String,
 }
 
 impl BucketClient {
     pub fn new(endpoint: String, token: String) -> Self {
+        Self::with_user_agent(endpoint, token, USER_AGENT)
+    }
+
+    /// A client that names another tool in its `User-Agent` (a tool that uses
+    /// hf-s3ream as a library), so the Hub's logs tell the two apart.
+    pub fn with_user_agent(endpoint: String, token: String, user_agent: &str) -> Self {
         // reqwest has NO default timeout: a black-holed connection would hang a
         // token fetch or a batch commit forever, with zero logs — the copier
         // just sits at 0 MiB/s. Cap every request (180s covers a multi-MB
@@ -440,7 +454,7 @@ impl BucketClient {
         // the TCP path alive, and don't reuse long-idle pooled connections
         // (a NAT that silently dropped one turns reuse into a hang).
         let http = reqwest::Client::builder()
-            .user_agent(concat!("hf-s3ream/", env!("CARGO_PKG_VERSION")))
+            .user_agent(user_agent)
             .timeout(Duration::from_secs(180))
             .connect_timeout(Duration::from_secs(10))
             .tcp_keepalive(Duration::from_secs(30))
@@ -451,7 +465,13 @@ impl BucketClient {
             http,
             endpoint,
             token,
+            user_agent: user_agent.to_string(),
         }
+    }
+
+    /// The `User-Agent` this client sends.
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
     }
 
     /// Send a request built by `build`, retrying transport failures
@@ -541,8 +561,19 @@ impl BucketClient {
         bucket: &BucketRef,
         paths: &[String],
     ) -> Result<HashMap<String, u64>> {
+        Ok(file_sizes(self.paths_info_entries(bucket, paths).await?).collect())
+    }
+
+    /// POST /api/buckets/{id}/paths-info — the entries of `paths` that exist
+    /// at the destination, as the server sends them (size, hash, mode, mtime).
+    /// Paths the bucket doesn't have are absent from the response.
+    pub async fn paths_info_entries(
+        &self,
+        bucket: &BucketRef,
+        paths: &[String],
+    ) -> Result<Vec<PathInfo>> {
         let url = format!("{}/api/buckets/{}/paths-info", self.endpoint, bucket.id());
-        let mut sizes = HashMap::with_capacity(paths.len());
+        let mut out = Vec::with_capacity(paths.len());
         for chunk in paths.chunks(PATHS_INFO_BATCH) {
             let body = serde_json::json!({ "paths": chunk });
             let resp = self
@@ -556,13 +587,13 @@ impl BucketClient {
                 let body = resp.text().await.unwrap_or_default();
                 bail!("paths-info failed: HTTP {status}: {body}");
             }
-            let entries = resp
-                .json::<Vec<PathInfo>>()
-                .await
-                .context("decode paths-info")?;
-            sizes.extend(file_sizes(entries));
+            out.extend(
+                resp.json::<Vec<PathInfo>>()
+                    .await
+                    .context("decode paths-info")?,
+            );
         }
-        Ok(sizes)
+        Ok(out)
     }
 
     /// GET /api/buckets/{id} — `updatedAt` moves on every change to the files.
@@ -759,7 +790,12 @@ mod tests {
         .unwrap();
         assert_eq!(entries[0].xet_hash.as_deref(), Some("abc"));
         assert_eq!(entries[0].mode, Some(0o100755));
+        assert_eq!(
+            entries[0].mtime.as_deref(),
+            Some("2026-11-30T00:00:00.000Z")
+        );
         assert_eq!(entries[1].size, None);
+        assert_eq!(entries[1].mtime, None);
         assert_eq!(entries[2].mode, None);
         let sizes: Vec<_> = file_sizes(entries).collect();
         assert_eq!(

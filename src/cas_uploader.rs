@@ -74,6 +74,28 @@ impl CasUploaderFactory {
         bucket: BucketRef,
         limiter: Arc<Limiter>,
     ) -> Result<Self> {
+        Self::build(bucket_client, bucket, limiter, None).await
+    }
+
+    /// As [`CasUploaderFactory::new`], and every request to CAS carries
+    /// `User-Agent: <user_agent>`, so CAS's logs can tell the tool's traffic
+    /// apart. Without it, xet's client sends no `User-Agent` at all.
+    pub async fn with_user_agent(
+        bucket_client: Arc<BucketClient>,
+        bucket: BucketRef,
+        limiter: Arc<Limiter>,
+        user_agent: &str,
+    ) -> Result<Self> {
+        let headers = user_agent_headers(user_agent)?;
+        Self::build(bucket_client, bucket, limiter, Some(Arc::new(headers))).await
+    }
+
+    async fn build(
+        bucket_client: Arc<BucketClient>,
+        bucket: BucketRef,
+        limiter: Arc<Limiter>,
+        headers: Option<Arc<reqwest::header::HeaderMap>>,
+    ) -> Result<Self> {
         let initial = bucket_client
             .get_cas_write_token(&bucket)
             .await
@@ -98,7 +120,7 @@ impl CasUploaderFactory {
             initial.cas_url.clone(),
             Some((initial.access_token, initial.exp)),
             Some(refresher),
-            None,
+            headers,
         )
         .map_err(|e| anyhow::anyhow!("default_config: {e}"))?;
 
@@ -119,6 +141,17 @@ impl CasUploaderFactory {
             limiter: self.limiter.clone(),
         })
     }
+}
+
+/// The headers xet's client adds to every CAS request: only `User-Agent`.
+fn user_agent_headers(user_agent: &str) -> Result<reqwest::header::HeaderMap> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_str(user_agent)
+            .with_context(|| format!("User-Agent {user_agent:?}"))?,
+    );
+    Ok(headers)
 }
 
 /// Most xorb uploads the xet client runs at once, from the same config
@@ -226,5 +259,21 @@ impl TokenRefresher for BucketTokenRefresher {
             .await
             .map_err(|e| AuthError::TokenRefreshFailure(e.to_string()))?;
         Ok((info.access_token, info.exp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_user_agent_is_the_only_header() {
+        let h = user_agent_headers("fsx2bucket/0.2.0 hf-s3ream/0.3.15").unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            h.get(reqwest::header::USER_AGENT).unwrap(),
+            "fsx2bucket/0.2.0 hf-s3ream/0.3.15"
+        );
+        assert!(user_agent_headers("bad\nagent").is_err());
     }
 }
