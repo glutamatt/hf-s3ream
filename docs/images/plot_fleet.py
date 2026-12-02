@@ -4,6 +4,7 @@
 
 Reads docs/images/data/*.csv (see the header of each file) and writes
 docs/images/fleet-timeline.png and docs/images/throughput-per-copier.png.
+progress_csv.py makes a CSV file from the logs of a planner Job.
 """
 
 import csv
@@ -19,6 +20,7 @@ HERE = Path(__file__).parent
 DATA = HERE / "data"
 
 BLUE, ORANGE = "#257de0", "#f47230"
+LIGHT_BLUE = "#b7d4f5"
 TEXT, MUTED, GRID = "#191919", "#666666", "#e6e6e6"
 GIB = 1024.0
 
@@ -57,17 +59,32 @@ def note(ax, text, xy, xytext):
     )
 
 
+def rolling_mean(values, half):
+    """The mean of each value with its `half` neighbours on each side."""
+    means = []
+    for i in range(len(values)):
+        window = values[max(0, i - half) : i + half + 1]
+        means.append(sum(window) / len(window))
+    return means
+
+
 def timeline():
-    """One copy, its first 20 minutes: the fleet grows, holds, is cut, then drains."""
-    rows = [r for r in load("goes18-2024.csv") if r["t_s"] <= 20 * 60]
+    """One copy, its first 20 minutes: the fleet grows, stops, goes back to its best size, then drains."""
+    rows = [r for r in load("goes18-2025.csv") if r["t_s"] <= 20 * 60]
     t = [r["t_s"] / 60 for r in rows]
+    gibps = [r["hf_mibps_5s"] / GIB for r in rows]
+    # One sample every 5 s is noisy: draw it light, and its mean over one minute on top.
+    mean = rolling_mean(gibps, 6)
     fig, (top, bottom) = plt.subplots(2, 1, sharex=True, figsize=(9, 6.2))
 
-    top.plot(t, [r["hf_mibps_5s"] / GIB for r in rows], color=BLUE, lw=2)
+    top.plot(t, gibps, color=LIGHT_BLUE, lw=1)
+    top.plot(t, mean, color=BLUE, lw=2)
     top.set_ylabel("GiB/s")
     top.set_title("Throughput of the whole fleet", loc="left", color=TEXT, fontsize=12)
-    top.set_ylim(0, 55)
-    note(top, "plateau: the destination registers\n~1,000 files/s", (8.3, 41.4), (0.3, 44))
+    top.set_ylim(0, 60)
+    top.text(0.2, 54, "5-second samples, and their mean over 1 minute", color=MUTED, fontsize=10)
+    note(top, "plateau: the destination registers\n~1,000 files/s", (7.6, 40), (0.2, 43))
+    note(top, "the fleet goes down to 42:\nless throughput while it drains", (13.8, 32), (14.6, 47))
 
     bottom.step(t, [r["target"] for r in rows], where="post", color=ORANGE, lw=2)
     bottom.plot(t, [r["running"] for r in rows], color=BLUE, lw=2)
@@ -77,10 +94,10 @@ def timeline():
     bottom.set_ylim(0, 72)
     bottom.set_xlim(-0.5, 20)
     bottom.set_xticks(range(0, 21, 5))
-    bottom.text(17.2, 47.5, "allowed", color=ORANGE, fontsize=10)
+    bottom.text(17.2, 49.5, "allowed", color=ORANGE, fontsize=10)
     bottom.text(5.8, 19, "running", color=BLUE, fontsize=10)
-    note(bottom, "+4 copiers a minute", (7.0, 37), (1.0, 52))
-    note(bottom, "no gain from 25 % more copiers:\n× 0.7 (64 → 41)", (13.05, 63), (14.0, 60))
+    note(bottom, "+4 copiers a minute", (7.0, 40), (1.0, 52))
+    note(bottom, "no gain from more copiers:\nback to the best size (56 → 42)", (12.75, 56), (13.6, 62))
     note(bottom, "nothing left to launch:\nthe fleet drains", (16.3, 30), (9.6, 8))
 
     fig.tight_layout()
