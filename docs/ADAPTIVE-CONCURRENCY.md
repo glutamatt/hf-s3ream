@@ -36,7 +36,7 @@ target = 16                        # copiers allowed at once, within the plan's 
 
 every minute, but not during the measure after a cut:
     if the fleet filled its target at some point of that minute:
-        target = target + 4
+        target = min(target + 4, ceiling)
 
 while ranges are left to launch, measure 2 minutes, then again:
     N    = the copiers launched during the measure, on average
@@ -45,16 +45,19 @@ while ranges are left to launch, measure 2 minutes, then again:
     if the previous measure cut the fleet:          decide nothing   # it is still shrinking
     elif P is lower than best, at the same size:    target = 0.7 × N, forget the old measures
     elif P is lower than best, with more copiers:   target = 0.7 × N
-    elif P is not higher, with 25 % more copiers:   target = 0.7 × N
+    elif P is not higher, with 25 % more copiers
+         (or for a whole measure at the ceiling):   target = the best size
+    ceiling = 1.25 × the best size, once a measure with more copiers is not higher; none after a clear gain
 ```
 
 The words of this rule:
 
-- **The fleet `N`** counts the copiers launched: running, or waiting for a machine. When a fleet cannot fill its target (a slow listing, few ranges left), its target does not grow more.
+- **The fleet `N`** is an average: the number of copiers launched (running, or waiting for a machine), averaged over the 2 minutes of the measure. It is not the target. While the fleet grows by 4 copiers a minute, `N` stays below the target: on the copy below, the target was 64 and `N` was 59. When a fleet cannot fill its target (a slow listing, few ranges left), its target does not grow more.
 - **The throughput** is the bytes that the copiers send per second.
 - **The latency** is the geometric mean of two calls that CAS answers: the upload grant and the xorb commit. Each copier gives the 90th percentile of each call, and the planner takes the median over the copiers. The shard is not in the latency: copiers send one at the end of a session, often together, so its time depends more on this than on CAS. The PUT is not in it either: it goes to the storage, not to CAS.
 - **Lower, higher** mean by more than 2σ. The 2 minutes are cut in 4 slices. The noise `σ` is the spread of the slices around their trend, pooled over the last 10 minutes.
 - **The best** measure: of the measures with the most power, the one with the fewest copiers. The same power with fewer copiers costs less.
+- **The ceiling**: once a measure with more copiers than the best is not clearly better, the fleet grows no further than 25 % past the best size. A clear gain removes it. Without it, the fleet grows during the measure that sees no gain and during the next one: on a real copy, it reached 1.5 × its best size (64 copiers for 42.7) before a measure could tell. A whole measure at the ceiling also decides: ranges end all the time, so the fleet is often one copier short, and its average rarely reaches 25 % past the best size.
 - **The first measure** starts 30 s after the first 16 copiers run. There is no measure when no range is left to launch: the fleet then only ends its last ranges, and there is nothing to decide.
 
 What the fleet does in each case:
@@ -64,19 +67,19 @@ What the fleet does in each case:
 | The latency stays flat and the throughput grows | It keeps growing. |
 | CAS adds capacity | The power grows: it keeps growing. |
 | The latency grows faster than the throughput | It shrinks. |
-| Copiers add nothing (a slow source, the destination's file registrations) | It goes up and down between its best size and 25 % above it. |
+| Copiers add nothing (a slow source, the destination's file registrations) | It goes up to 25 % above its best size, then back to its best size. |
 | CAS gets slower at the same size (other users) | It shrinks, and starts again from new measures. |
 
 ## On a real copy
 
 ![Throughput and fleet size during a 32.9 TiB copy: the fleet grows by 4 copiers a minute from 16 to 64, the throughput reaches ~43 GiB/s and stays there, the fleet is cut to 41, then drains as the last ranges end.](images/fleet-timeline.png)
 
-*A copy of `s3://noaa-goes18/ABI-L1b-RadF/2024/` (838,802 files, 32.9 TiB, verified). The fleet grows by 4 copiers a minute. The throughput stops growing near 43 GiB/s, while the fleet continues to grow, up to 64. The next measure sees no clear gain with 25 % more copiers than the best size. So it cuts the fleet to 41. Then no range is left to launch, and the last copiers end. At the end, one range ran again. The throughput is a 5-second sample every ~30 s, so it is noisy. Data: the `PLAN_PROGRESS` lines of the planner ([`images/data/goes18-2024.csv`](images/data/goes18-2024.csv)).*
+*A copy of `s3://noaa-goes18/ABI-L1b-RadF/2024/` (838,802 files, 32.9 TiB, verified). The fleet grows by 4 copiers a minute. The throughput stops growing near 43 GiB/s, while the fleet continues to grow, up to 64. The next measure sees no clear gain with 25 % more copiers than the best size. This copy ran with the rule of v0.3.15, before the ceiling and the return to the best size: it cut the fleet to 0.7 × N, with N = 59 copiers on average during the measure (the fleet was still growing), so 41. Then no range is left to launch, and the last copiers end. At the end, one range ran again. The throughput is a 5-second sample every ~30 s, so it is noisy. Data: the `PLAN_PROGRESS` lines of the planner ([`images/data/goes18-2024.csv`](images/data/goes18-2024.csv)).*
 
 ## Why this rule
 
 - **Steps, not doublings.** When copiers are added at a regular pace, CAS has time to scale. Doubling from 32 to 64 copiers added ~35 GiB/s in one minute, and CAS answered with many 500 errors. Doubling from 8 was also slow at the start. So the fleet now starts at 16.
-- **A gentle cut.** × 0.7 is the β of CUBIC, gentler than the ½ of Reno. When the throughput stays flat, the cut comes at 25 % above the best size, so it lands near the best size (0.7 × 1.25 ≈ 0.9 of it). No copier is stopped: the fleet only gets smaller as its ranges end.
+- **A gentle cut.** × 0.7 is the β of CUBIC, gentler than the ½ of Reno. It is only for congestion: the power drops, so CAS answers slower. When copiers add nothing, nothing is congested: they only cost. So the fleet goes back to its best size, which gave the same power. Before, the fleet also went × 0.7 there: it grew to 1.5 × its best size, was cut by a third, and its throughput dipped while it drained (64 → 41 copiers, 34 GiB/s for 2 minutes instead of 43). No copier is stopped: the fleet only gets smaller as its ranges end.
 - **One cut per event.** A fleet gets smaller as its ranges end. So the measure after a cut sees a fleet that is still getting smaller, not its new size. This measure decides nothing, and the fleet does not grow during it. TCP also cuts only once per congestion event. (Without this rule, a real copy was cut twice in a row, 64 → 41 → 36.)
 - **Few rules.** An earlier version added copiers with the steps of Rprop, tested a larger fleet every 10 minutes, and got smaller at each tie. Its rules added up, and in the tests the fleet went from 4 to 41 copiers and back.
 - **A best that ages.** Each measure leaves the 10-minute window on its own, so the best measure ages slowly. Before, a single best measure expired at once. Then the next measure took its place, even a measure taken after the knee, and the fleet lost its reference.
@@ -111,7 +114,7 @@ The xet client also keeps at most 64 xorb uploads in flight per copier (its high
 - `--max-inflight` (or *Advanced* in the Space) sets the limit of the plan: the fleet size stays within it. The plan proposes up to 64.
 - The planner reads the logs of the copiers to measure the fleet. With `--no-live-progress`, it does not read them, and it starts up to `--max-inflight` copiers at once.
 - `--brake shadow` computes the rate of the copier and logs it, but does not apply it. `--brake off` turns the brake off.
-- In the log of the planner, `PLAN_PROGRESS` gives the latency of the fleet (`latency`) and the size allowed (`target`). Each measure is logged as a `growth: measure` line: the size before and after, the change of power, `σ`, and the reason.
+- In the log of the planner, `PLAN_PROGRESS` gives the latency of the fleet (`latency`) and the size allowed (`target`). Each measure is logged as a `growth: measure` line: the size before and after, the change of power, `σ`, the best size, the ceiling, and the reason. Its `copiers` field is `N`, the average over the measure, not the target (`from` and `to` are targets).
 - In the log of a copier, each `PROGRESS` line gives the state of the brake (`brake`: rate, last action, cuts, errors seen, latency). Each cut is logged.
 
 ## Testing
