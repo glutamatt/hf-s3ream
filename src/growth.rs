@@ -29,17 +29,26 @@
 //! ```text
 //! less power than the best (beyond 2σ), with more copiers:  N × 0.7, then one measure without decision
 //! less power at the best size (CAS changed):                N × 0.7, the old measures forgotten, then the same
-//! no clear gain, with 25 % more copiers than the best:      N × 0.7, then one measure without decision
-//! otherwise (fewer copiers than the best included):         +4 copiers a minute
+//! no clear gain, with 25 % more copiers than the best
+//!   (or a whole measure at the ceiling):                    back to the best size, then the same
+//! otherwise (fewer copiers than the best included):         +4 copiers a minute, up to the ceiling
 //! ```
 //!
+//! **The ceiling.** Once a measure with more copiers than the best shows no
+//! clear gain (or a loss), the fleet grows no further than [`UNPAID`] past
+//! the best size, until a measure shows a clear gain. Without it, the ramp
+//! went on during the measure that saw no gain, and the next one: the fleet
+//! reached 1.5× its best size before a measure could tell (42.7 → 64 copiers
+//! on a real run), then was cut to 41 and dipped as it drained.
+//!
 //! - latency stable, throughput up: `P` up, the fleet keeps growing;
-//! - CAS adds capacity: `P` up more, the fleet keeps growing;
+//! - CAS adds capacity: `P` up more, the fleet keeps growing (a clear gain
+//!   lifts the ceiling);
 //! - latency up faster than throughput: `P` down, the fleet shrinks;
-//! - copiers that add nothing (a slow source, our own pipeline): the fleet
-//!   grows 25 % past its best size, shrinks, grows again: it saw-tooths
-//!   around the best size, as a TCP flow does around the capacity of its
-//!   path.
+//! - copiers that add nothing (a slow source, the destination's file
+//!   registrations): the fleet grows to 25 % past its best size, goes back
+//!   to the best size, grows again: it saw-tooths just above the best size.
+//!   No × 0.7 there: nothing is congested, the copiers only did not pay.
 //!
 //! **Additive increase** ([`RAMP_COPIERS`] every [`RAMP_EVERY`], ~4 GiB/s more
 //! per minute), not doublings: doubling from 32 to 64 copiers added ~35 GiB/s
@@ -76,7 +85,8 @@ const RAMP_EVERY: Duration = Duration::from_secs(60);
 /// Multiplicative decrease.
 const DECREASE: f64 = 0.7;
 /// No clear gain with this share more copiers than the best size: they did
-/// not pay.
+/// not pay. Also the ceiling, once copiers stop paying: the fleet grows no
+/// further than this share past the best size.
 const UNPAID: f64 = 0.25;
 /// A change of power counts when it is over this many σ.
 const SIGNIFICANT: f64 = 2.0;
@@ -138,6 +148,8 @@ struct Measure {
     last_at: Instant,
     last_bytes: u64,
     slices: [Slice; SLICES],
+    /// The target sat at the ceiling for the whole measure.
+    at_ceiling: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +205,9 @@ pub struct Growth {
     /// After a decrease, the next measure decides nothing: the fleet is
     /// still shrinking.
     hold: bool,
+    /// The most copiers the ramp may reach, set once copiers stop paying,
+    /// lifted by a clear gain.
+    ceiling: Option<usize>,
 }
 
 impl Growth {
@@ -208,12 +223,19 @@ impl Growth {
             last_ramp: now,
             filled: false,
             hold: false,
+            ceiling: None,
         }
     }
 
     /// How many copiers may run now.
     pub fn target(&self) -> usize {
         self.target
+    }
+
+    /// Copiers stopped paying and the ramp may add none: the target is at the
+    /// ceiling, or at the limit of the plan below it.
+    fn at_ceiling(&self) -> bool {
+        self.ceiling.is_some_and(|c| self.target >= c.min(self.max))
     }
 
     /// Read the fleet (every few seconds).
@@ -229,8 +251,9 @@ impl Growth {
         }
         if !self.hold && now.duration_since(self.last_ramp) >= RAMP_EVERY {
             self.last_ramp = now;
-            if self.filled && self.target < self.max {
-                self.target = (self.target + RAMP_COPIERS).min(self.max);
+            let top = self.ceiling.map_or(self.max, |c| c.min(self.max));
+            if self.filled && self.target < top {
+                self.target = (self.target + RAMP_COPIERS).min(top);
             }
             self.filled = false;
         }
@@ -266,6 +289,7 @@ impl Growth {
                         last_at: now,
                         last_bytes: v.bytes,
                         slices: Default::default(),
+                        at_ceiling: self.at_ceiling(),
                     };
                     m.add(now, &v);
                     State::Measure(Box::new(m))
@@ -275,17 +299,19 @@ impl Growth {
             }
             State::Measure(mut m) => {
                 m.add(now, &v);
+                m.at_ceiling &= self.at_ceiling();
                 if now.duration_since(m.since) < MEASURE_FOR {
                     State::Measure(m)
                 } else {
-                    self.measured(now, m.point());
+                    self.measured(now, m.point(), m.at_ceiling);
                     State::Settle { ready_since: None }
                 }
             }
         };
     }
 
-    fn measured(&mut self, now: Instant, p: Point) {
+    /// `at_ceiling`: the target sat at the ceiling for the whole measure.
+    fn measured(&mut self, now: Instant, p: Point, at_ceiling: bool) {
         self.measured_once = true;
         let n = p.copiers;
         while self
@@ -310,17 +336,43 @@ impl Growth {
         // throughput as ranges end unreplaced. Read as past the knee, it
         // cut the fleet a second time on a real run (64 → 41 → 36).
         let held = std::mem::take(&mut self.hold);
+        // The ceiling: more copiers than the best without a clear gain, they
+        // did not pay; a clear gain lifts it. Kept from measure to measure
+        // (on the best of the moment) until then.
+        if !held {
+            let ceiling = |best_n: f64| ((best_n * (1.0 + UNPAID)).ceil() as usize).max(1);
+            self.ceiling = match vs_best {
+                Some((c, _)) if c.verdict == Verdict::Better => None,
+                Some((_, best_n)) if n > best_n || self.ceiling.is_some() => Some(ceiling(best_n)),
+                _ => self.ceiling,
+            };
+        }
+        // Congestion (less power) cuts by DECREASE. No gain is not
+        // congestion: the copiers only did not pay, the fleet goes back to the
+        // size that gave the same power. A whole measure at the ceiling is
+        // that test too: its copiers, often one short of the target as ranges
+        // end, rarely reach 25 % past the best on average.
+        let cut = |n: f64| (n * DECREASE).round() as usize;
         let decrease = match vs_best {
             _ if held => None,
             Some((c, best_n)) if c.verdict == Verdict::Worse && (n - best_n).abs() < 1.0 => {
                 self.recent.clear();
-                Some("less power at the best size: CAS changed")
+                self.ceiling = None;
+                Some((cut(n), "less power at the best size: CAS changed"))
             }
-            Some((c, best_n)) if c.verdict == Verdict::Worse && n > best_n => {
-                Some("less power with more copiers than the best: past the knee")
-            }
-            Some((c, best_n)) if c.verdict == Verdict::Same && n >= best_n * (1.0 + UNPAID) => {
-                Some("no gain from 25 % more copiers than the best")
+            Some((c, best_n)) if c.verdict == Verdict::Worse && n > best_n => Some((
+                cut(n),
+                "less power with more copiers than the best: past the knee",
+            )),
+            Some((c, best_n))
+                if c.verdict == Verdict::Same
+                    && n > best_n
+                    && (at_ceiling || n >= best_n * (1.0 + UNPAID)) =>
+            {
+                Some((
+                    best_n.round() as usize,
+                    "no gain from 25 % more copiers than the best: back to the best size",
+                ))
             }
             _ => None,
         };
@@ -328,8 +380,8 @@ impl Growth {
 
         let from = self.target;
         let why = match decrease {
-            Some(why) => {
-                self.target = ((n * DECREASE).round() as usize).clamp(1, self.max);
+            Some((to, why)) => {
+                self.target = to.clamp(1, self.max);
                 self.hold = true;
                 why
             }
@@ -345,6 +397,7 @@ impl Growth {
             power_change = shown.map(|c| format!("{:+.1}%", (c.delta.exp() - 1.0) * 100.0)),
             sigma = shown.map(|c| format!("{:.1}%", c.sigma * 100.0)),
             best_copiers = self.best(noise).map(|b| format!("{:.1}", b.copiers)),
+            ceiling = self.ceiling,
             mibps = format!("{:.0}", p.mibps()),
             "growth: measure"
         );
@@ -676,12 +729,13 @@ mod tests {
         let mut g = Growth::new(64, t0);
         let mut sim = Sim::new(t0, 0.05);
         sim.run(&mut g, Duration::from_secs(90 * 60), capped, flat);
-        // A saw-tooth from ~the best size up to 25 % past it, plus the copiers
-        // the ramp adds during one measure: no runaway, but up to ~2× the 22
-        // copiers needed at its peaks (the price of measuring while growing).
+        // A saw-tooth from ~the best size up to 25 % past it (the ceiling),
+        // over by the copiers the ramp adds during one measure only before a
+        // measure set the ceiling, or after a lucky "clear gain" lifted it.
+        // (Before the ceiling, every climb went up to ~2× the 22 copiers.)
         let median = sim.median_of_last(20);
-        assert!((18..=34).contains(&median), "{median}: {:?}", sim.sizes);
-        assert!(sim.sizes.iter().all(|s| *s <= 48), "{:?}", sim.sizes);
+        assert!((22..=32).contains(&median), "{median}: {:?}", sim.sizes);
+        assert!(sim.sizes.iter().all(|s| *s <= 40), "{:?}", sim.sizes);
     }
 
     #[test]
@@ -757,7 +811,7 @@ mod tests {
                 slices: vec![(42_000.0, Latency::default()); SLICES],
             },
         ));
-        g.measured(t0 + Duration::from_secs(120), shrinking);
+        g.measured(t0 + Duration::from_secs(120), shrinking, false);
         assert_eq!(g.target(), 60);
         assert!(!g.hold);
     }
@@ -1024,6 +1078,81 @@ mod tests {
         assert_eq!(
             compare(&calm, &agitated, noise).unwrap().verdict,
             Verdict::Worse
+        );
+    }
+
+    #[test]
+    fn copiers_past_a_plateau_go_back_to_the_best_size() {
+        // A real run: ~1 GiB/s a copier up to 43 (the destination's file
+        // registrations), nothing more after, latency flat. The fleet went
+        // 16 → 64, was cut to 41 (0.7 × 59), and dipped as it drained.
+        let plateau = |c: usize| 1000.0 * c.min(43) as f64;
+        let t0 = Instant::now();
+        let mut g = Growth::new(64, t0);
+        let mut sim = Sim::new(t0, 0.0);
+        sim.run(&mut g, Duration::from_secs(60 * 60), plateau, flat);
+        // It stops 25 % past its best size (45: measured while ramping),
+        // goes back to it, never under the knee: a saw-tooth 45 ↔ 57.
+        let peak = sim.sizes.iter().position(|s| *s == 57).unwrap();
+        assert!(sim.sizes.iter().all(|s| *s <= 57), "{:?}", sim.sizes);
+        assert!(
+            sim.sizes[peak..].iter().all(|s| *s >= 45),
+            "{:?}",
+            sim.sizes
+        );
+    }
+
+    #[test]
+    fn a_whole_measure_at_the_ceiling_decides_even_a_copier_short() {
+        let t0 = Instant::now();
+        let mut g = Growth::new(64, t0);
+        g.target = 50;
+        g.ceiling = Some(50);
+        g.measured_once = true;
+        g.recent.push_back((
+            t0,
+            Point {
+                copiers: 40.0,
+                slices: vec![(40_000.0, Latency::default()); SLICES],
+            },
+        ));
+        // Ranges end all the time: one copier of 50 is missing half the
+        // time, 49.5 on average, under 1.25 × 40. The same power.
+        let mut bytes = 0u64;
+        for k in 1..=25u32 {
+            let active = 50 - (k % 2) as usize;
+            bytes += 40_000 * 1024 * 1024 * 5;
+            g.observe(
+                t0 + TICK * k,
+                View {
+                    running: active,
+                    active,
+                    bytes,
+                    more_to_launch: true,
+                    ..View::default()
+                },
+            );
+        }
+        assert_eq!(g.target(), 40);
+        assert!(g.hold);
+    }
+
+    #[test]
+    fn a_clear_gain_lifts_the_ceiling() {
+        // The fleet tops out at 22 GiB/s, then at 44 (the source or the
+        // destination got faster): it grows past its old ceiling.
+        let capped = |cap: f64| move |c: usize| (1000.0 * c as f64).min(cap);
+        let t0 = Instant::now();
+        let mut g = Growth::new(128, t0);
+        let mut sim = Sim::new(t0, 0.05);
+        sim.run(&mut g, Duration::from_secs(30 * 60), capped(22_528.0), flat);
+        let before = sim.median_of_last(10);
+        sim.run(&mut g, Duration::from_secs(40 * 60), capped(45_056.0), flat);
+        let after = sim.median_of_last(10);
+        assert!(
+            (22..=32).contains(&before) && (44..=64).contains(&after),
+            "{before} then {after}: {:?}",
+            sim.sizes
         );
     }
 }
