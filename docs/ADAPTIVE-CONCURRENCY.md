@@ -52,7 +52,7 @@ while ranges are left to launch, measure 2 minutes, then again:
 
 The words of this rule:
 
-- **The fleet `N`** counts the copiers launched: running, or waiting for a machine. When a fleet cannot fill its target (a slow listing, few ranges left), its target does not grow more.
+- **The fleet `N`** is an average: the number of copiers launched (running, or waiting for a machine), averaged over the 2 minutes of the measure. It is not the target. While the fleet grows by 4 copiers a minute, `N` stays below the target: on the copy below, the target was 64 and `N` was 59. When a fleet cannot fill its target (a slow listing, few ranges left), its target does not grow more.
 - **The throughput** is the bytes that the copiers send per second.
 - **The latency** is the geometric mean of two calls that CAS answers: the upload grant and the xorb commit. Each copier gives the 90th percentile of each call, and the planner takes the median over the copiers. The shard is not in the latency: copiers send one at the end of a session, often together, so its time depends more on this than on CAS. The PUT is not in it either: it goes to the storage, not to CAS.
 - **Lower, higher** mean by more than 2σ. The 2 minutes are cut in 4 slices. The noise `σ` is the spread of the slices around their trend, pooled over the last 10 minutes.
@@ -114,7 +114,7 @@ The xet client also keeps at most 64 xorb uploads in flight per copier (its high
 - `--max-inflight` (or *Advanced* in the Space) sets the limit of the plan: the fleet size stays within it. The plan proposes up to 64.
 - The planner reads the logs of the copiers to measure the fleet. With `--no-live-progress`, it does not read them, and it starts up to `--max-inflight` copiers at once.
 - `--brake shadow` computes the rate of the copier and logs it, but does not apply it. `--brake off` turns the brake off.
-- In the log of the planner, `PLAN_PROGRESS` gives the latency of the fleet (`latency`) and the size allowed (`target`). Each measure is logged as a `growth: measure` line: the size before and after, the change of power, `σ`, the best size, the ceiling, and the reason.
+- In the log of the planner, `PLAN_PROGRESS` gives the latency of the fleet (`latency`) and the size allowed (`target`). Each measure is logged as a `growth: measure` line: the size before and after, the change of power, `σ`, the best size, the ceiling, and the reason. Its `copiers` field is `N`, the average over the measure, not the target (`from` and `to` are targets).
 - In the log of a copier, each `PROGRESS` line gives the state of the brake (`brake`: rate, last action, cuts, errors seen, latency). Each cut is logged.
 
 ## Testing
