@@ -35,11 +35,47 @@ const $ = (id) => document.getElementById(id);
 const show = (id) => $(id).classList.remove("hidden");
 const hide = (id) => $(id).classList.add("hidden");
 
+// ---------- the address of a copy ----------
+// ?run=<namespace>/<planner Job id> names the copy on the page: the same
+// reference as `hf s3ream attach`. Reload the page, or open the link later, and
+// the page follows that copy again (HF Jobs keeps the logs about 30 days).
+// The Space runs in an iframe of the HF page. That page gives its query to the
+// Space on the first load only, and changes its own address when the Space
+// asks with postMessage. Each change adds an entry to the history, and Back
+// does not tell the Space (measured 2026-12-02): so the page asks only once,
+// when it starts a copy.
+const JOB_ID_RE = /^[0-9a-f]{24}$/;
+const NAMESPACE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// {ns, id} of a reference, or null.
+function parseRunRef(ref) {
+  const [ns, id, more] = String(ref).split("/");
+  return more === undefined && NAMESPACE_RE.test(ns || "") && JOB_ID_RE.test(id || "") ? { ns, id } : null;
+}
+// The address of the Space (path and query), without the parameters in
+// `drop`, with `add` ("key=value") at the end. The parameters HF puts in the
+// address of a private Space stay.
+function spaceAddress(drop, add = "") {
+  const q = new URLSearchParams(location.search);
+  for (const k of drop) q.delete(k);
+  const all = [q.toString(), add].filter(Boolean).join("&");
+  return location.pathname + (all ? `?${all}` : "");
+}
+// The copy the page shows, in the address of the Space; `announce`: also in
+// the address of the HF page around it.
+function setRunAddress(ref, announce) {
+  history.replaceState(null, "", spaceAddress(["run", "code", "state"], `run=${ref}`));
+  if (announce && window.parent !== window) window.parent.postMessage({ queryString: `run=${ref}` }, HF);
+}
+
 // ---------- auth ----------
+// The copy named by the address, until the sign-in: the sign-in leaves the
+// page, and the reference comes back in the OAuth state.
+let signinRunRef = null;
 async function init() {
   // ?demo=1 → drive the live view with synthetic data through the real code
   // paths (chart, tiles, range map). For UI work without launching jobs.
-  if (new URLSearchParams(location.search).has("demo")) return startDemo();
+  const query = new URLSearchParams(location.search);
+  if (query.has("demo")) return startDemo();
   let res = null;
   try { res = await oauthHandleRedirectIfPresent(); } catch (e) { console.warn(e); }
   if (res && res.accessToken) {
@@ -53,11 +89,26 @@ async function init() {
     show("who"); show("form");
     $("dst").value = userNs ? `${userNs}/s3ream` : "";
     readAccount();
+    // The address still holds the OAuth code: attachRun puts back the copy.
+    history.replaceState(null, "", spaceAddress(["code", "state", "run"]));
+    if (res.state) attachRun(res.state);
   } else {
+    signinRunRef = query.get("run");
+    if (signinRunRef) {
+      $("signin-run").textContent = `Sign in to follow the copy ${signinRunRef}.`;
+      show("signin-run");
+    }
     show("signin");
   }
 }
-$("login").onclick = async () => { window.location.href = await oauthLoginUrl(); };
+// The page comes back to its own address, without `run`: the copy to show
+// travels in the OAuth state.
+$("login").onclick = async () => {
+  window.location.href = await oauthLoginUrl({
+    redirectUrl: location.origin + spaceAddress(["run"]),
+    state: signinRunRef || undefined,
+  });
+};
 $("logout").onclick = (e) => {
   e.preventDefault();
   try { localStorage.clear(); sessionStorage.clear(); } catch {}
@@ -207,7 +258,8 @@ $("public").addEventListener("change", () => {
 // at load so the switch and the fields never disagree.
 applySourceMode();
 
-// Launch one Job via @huggingface/hub. `extra` = extra hf-s3ream args. Returns job id.
+// Launch one Job via @huggingface/hub. `extra` = extra hf-s3ream args.
+// Returns {id, createdAt}: the Job id, and its creation in ms (null if unknown).
 async function runJob({ src, dst, extra = [], flavor, timeoutSeconds, secrets, labels, dryRun = false }) {
   const command = ["hf-s3ream", src, dst, ...extra];
   if (dryRun) command.push("--dry-run");
@@ -232,7 +284,7 @@ async function runJob({ src, dst, extra = [], flavor, timeoutSeconds, secrets, l
     timeoutSeconds,
     labels,
   });
-  return job.id || job._id || job.jobId;
+  return { id: job.id || job._id || job.jobId, createdAt: Date.parse(job.createdAt) || null };
 }
 
 // Job secrets: the HF token always; the AWS credentials only when the source
@@ -249,29 +301,36 @@ function collectSecrets() {
 // Job stages that never change again.
 const TERMINAL = ["COMPLETED", "ERROR", "CANCELED", "DELETED"];
 
-async function jobStage(id) {
+async function jobStage(ns, id) {
   try {
-    const j = await getJob({ accessToken: token, namespace: userNs, jobId: id });
+    const j = await getJob({ accessToken: token, namespace: ns, jobId: id });
     return (j.status && j.status.stage) || j.stage || null;
   } catch { return null; }
 }
 
-async function cancelJob(id) {
+async function cancelJob(ns, id) {
   try {
-    await fetch(`${HF}/api/jobs/${encodeURIComponent(userNs)}/${id}/cancel`, {
+    await fetch(`${HF}/api/jobs/${encodeURIComponent(ns)}/${id}/cancel`, {
       method: "POST", headers: { Authorization: `Bearer ${token}` },
     });
   } catch (e) { console.warn("cancelJob failed", e); }
 }
 
 // Follow a Job's logs via @huggingface/hub's streamJobLogs async generator (it
-// unwraps the SSE envelope and yields {message}). Reconnect until a terminal
-// stage (covers "logs not ready just after submit" + dropped streams).
-async function followJob(id, onLine, signal) {
+// unwraps the SSE envelope and yields {message, timestamp}). The stream starts
+// from the first line of the log, and `onLine(message, ms)` gets the time the
+// log gives the line. Reconnect until a terminal stage (covers "logs not ready
+// just after submit" + dropped streams); a reconnect replays the log from the
+// start. `ended`: the Job's terminal stage, when already known — then a
+// stream read to its end is the whole log, with no stage check after it.
+// `signal` (an AbortSignal) stops the follow, and closes its stream.
+async function followJob(ns, id, onLine, { signal, ended } = {}) {
+  const fetchJob = signal ? (url, init) => fetch(url, { ...init, signal }) : undefined;
   for (let attempt = 0; attempt < 100000; attempt++) {
     if (signal && signal.aborted) return "ABORTED";
+    let dropped = false;
     try {
-      for await (const ev of streamJobLogs({ accessToken: token, namespace: userNs, jobId: id })) {
+      for await (const ev of streamJobLogs({ accessToken: token, namespace: ns, jobId: id, fetch: fetchJob })) {
         if (signal && signal.aborted) return "ABORTED";
         // The /logs SSE emits a synthetic "===== Job started" banner + an empty
         // line IMMEDIATELY — even while the job is still SCHEDULING. The python
@@ -279,15 +338,33 @@ async function followJob(id, onLine, signal) {
         // it so "a line arrived" reliably means "the container is running"
         // (followCopier promotes scheduling→running on the first line).
         if (!ev.message || ev.message.startsWith("===== Job started")) continue;
-        onLine(ev.message);
+        const ms = ev.timestamp instanceof Date ? ev.timestamp.getTime() : NaN;
+        onLine(ev.message, Number.isFinite(ms) ? ms : Date.now());
       }
-    } catch (e) { /* stream dropped; re-check stage below */ }
+    } catch (e) { dropped = true; }
     if (signal && signal.aborted) return "ABORTED";
-    const st = await jobStage(id);
-    if (st && TERMINAL.includes(st)) return st;
+    // A Job that has ended: a stream read to its end was the whole log; a
+    // dropped one is read again, a few times.
+    const st = ended || await jobStage(ns, id);
+    if (st && TERMINAL.includes(st) && (!dropped || attempt >= 3)) return st;
     await new Promise((r) => setTimeout(r, 2000));
   }
-  return await jobStage(id);
+  return await jobStage(ns, id);
+}
+
+// A marker line's JSON object (`PROGRESS {...}`), each value of the type the
+// page expects. A copy opened from its address may be anyone's Job, and the
+// values of its log go into the page: numbers stay finite numbers, booleans
+// and null stay; the strings named in `strings` stay strings; anything else
+// is dropped.
+function marker(line, strings = []) {
+  const o = JSON.parse(line.slice(line.indexOf(" ") + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(o && typeof o === "object" ? o : {})) {
+    if ((typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean" || v === null) out[k] = v;
+    else if (typeof v === "string" && strings.includes(k)) out[k] = v;
+  }
+  return out;
 }
 
 // ---------- formatting ----------
@@ -422,14 +499,14 @@ $("analyze").onclick = async () => {
   // same synchronous step as collectSecrets() and runJob() just below.
   const anon = publicSource();
   try {
-    const id = await runJob({
+    const { id } = await runJob({
       src, dst, extra: ["--dry-run-max-secs", String(DRY_RUN_LIST_S)], flavor: "cpu-basic",
       timeoutSeconds: DRY_RUN_TIMEOUT_S, secrets: collectSecrets(), dryRun: true,
     });
     lines.job = checkLine("run", `dry-run job <code>${id}</code> starting…`); render();
-    const signal = { aborted: false };
+    const follow_ = new AbortController();
     let running = false;
-    const follow = followJob(id, (line) => {
+    const follow = followJob(userNs, id, (line) => {
       // The listing budget starts with the container: count down from its first line.
       if (!running) {
         running = true; startDryCountdown(DRY_RUN_LIST_S);
@@ -456,12 +533,12 @@ $("analyze").onclick = async () => {
           lines.job = checkLine("run", `listing… <b>${(l.listed || 0).toLocaleString()}</b> objects scanned${sz}`); render();
         }
       }
-    }, signal);
+    }, { signal: follow_.signal });
     // The Job stops its own listing after DRY_RUN_LIST_S; this is the net for
     // a Job that never gets that far (stuck scheduling, S3 hanging).
     const deadline = new Promise((res) => setTimeout(res, DRY_RUN_TIMEOUT_S * 1000, "deadline"));
     const winner = await Promise.race([follow.then(() => "done"), deadline]);
-    if (winner === "deadline" && !plan) { signal.aborted = true; await cancelJob(id); }
+    if (winner === "deadline" && !plan) { follow_.abort(); await cancelJob(userNs, id); }
     stopDryCountdown();
   } catch (e) {
     stopDryCountdown();
@@ -551,13 +628,21 @@ let hasHf = false;              // any copier emitted hf_mibps_5s (new image)
 let hasCommit = false;          // any copier emitted `committed` (newer image)
 let planTotalFiles = 0, planTotalBytes = 0, rangesCut = 0, planDone = false;
 let planText = "", pausedNote = "";
-let runStartMs = 0;     // performance.now() at Run: the origin of every duration
-let runStartEpoch = 0;  // Date.now() at Run: the origin of the clock times shown
-let runEndMs = 0;       // performance.now() when PLAN_RESULT landed (freezes the clock)
-let peakSpeed = 0;      // max aggregate S3 rate seen this run, MiB/s
-let peakCrate = 0;      // max aggregate commit rate seen this run, files/s
-let lastCommitted = 0, lastCommitMs = 0; // when the committed count last grew
+// The run's clock, in ms since the epoch, as the Hub gives it: the planner
+// Job's creation, then the time of its last line. A copy opened from its link
+// shows the same times as one followed from its start.
+let runStartEpoch = 0;  // the planner Job's creation: the origin of every duration
+let runEndEpoch = 0;    // the end of the run (freezes the clock); 0 while it runs
+let lastLogEpoch = 0;   // the time of the newest log line of the run
+let peakSpeed = 0;      // max aggregate S3 rate of the run, MiB/s (from the chart)
+let peakCrate = 0;      // max aggregate commit rate of the run, files/s (from the chart)
+let lastCommitted = 0, lastCommitMs = 0; // when the committed count last grew (page time)
+let runNs = null;       // the namespace of the run's Jobs
 let plannerId = null, plannerStage = null;
+let planResult = null, planResultEpoch = 0; // the PLAN_RESULT line and its time
+// Aborts the follows of the run shown, and closes their streams, when the
+// page shows another one.
+let runAbort = new AbortController();
 // Ranges already counted. followJob reconnects when the log stream drops, and
 // the stream then replays from the start: without this, every RANGE line of a
 // long plan would count twice.
@@ -629,12 +714,29 @@ function heroMetric() {
   return hasCommit && commitHeavy() ? "files" : "bytes";
 }
 for (const b of document.querySelectorAll(".seg [data-metric]")) {
-  b.addEventListener("click", () => { metricChoice = b.dataset.metric; updateLive(); scheduleRender(); });
+  b.addEventListener("click", () => { metricChoice = b.dataset.metric; scheduleRender(); });
 }
 
+// The Hub's clock, seen from the page. A log line carries the Hub's time of
+// the line, and the page gets it after that time: a line from the future
+// means the page's clock is behind, by that much at least.
+let clockLagMs = 0;
+function noteLogTime(at) {
+  if (at > lastLogEpoch) lastLogEpoch = at;
+  if (at - Date.now() > clockLagMs) clockLagMs = at - Date.now();
+}
+const hubNow = () => Date.now() + clockLagMs;
+// The run's "now": its end, once known; for a planner that has ended (a copy
+// opened after its end, while its logs replay), its last line; else the
+// Hub's now.
+function runNowEpoch() {
+  if (runEndEpoch) return runEndEpoch;
+  if (TERMINAL.includes(String(plannerStage).toUpperCase())) return Math.max(lastLogEpoch, runStartEpoch);
+  return hubNow();
+}
 function runElapsedS() {
-  if (!runStartMs) return 0;
-  return ((runDone && runEndMs ? runEndMs : performance.now()) - runStartMs) / 1000;
+  if (!runStartEpoch) return 0;
+  return Math.max(0, (runNowEpoch() - runStartEpoch) / 1000);
 }
 
 // ---------- billing ----------
@@ -669,7 +771,7 @@ async function readBilling() {
     // Once read, keep the last figures through a failed poll.
     if (billingState !== "ok") { billingState = "unavailable"; stopBilling(); }
   }
-  updateLive(); scheduleRender();
+  scheduleRender();
 }
 // At Run the planner is not listed yet (it is still scheduling): read again
 // soon after, so the first billed minute shows up early, then once a minute.
@@ -687,12 +789,19 @@ function stopBilling() {
   billingEarly = [];
   if (billingTimer) { clearInterval(billingTimer); billingTimer = null; }
 }
-// After the run: one read now, one when the last started minute is billed.
+// After the run: one read soon, one when the last started minute is billed,
+// about a minute after the end. A run that ended earlier than that (opened
+// from its link) is read once, final.
+const BILLED_AFTER_END_MS = 70_000;
 function finishBilling() {
   stopBilling();
   if (demo || billingState === "unavailable" || billingState === "off") return;
-  setTimeout(readBilling, 5_000);
-  setTimeout(() => { billingFinal = true; readBilling(); }, 70_000);
+  const finalIn = (runEndEpoch || hubNow()) + BILLED_AFTER_END_MS - hubNow();
+  if (finalIn <= 0) { billingFinal = true; readBilling(); return; }
+  billingEarly = [
+    setTimeout(readBilling, Math.min(5_000, finalIn)),
+    setTimeout(() => { billingFinal = true; readBilling(); }, finalIn),
+  ];
 }
 // The run's Jobs: the planner and every copier attempt (respawns included).
 function runJobIds() { return [plannerId, ...Object.keys(copierState)].filter(Boolean); }
@@ -700,6 +809,47 @@ function runCost() {
   let usd = 0, minutes = 0, listed = 0;
   for (const id of runJobIds()) { const c = jobCost[id]; if (c) { usd += c.usd; minutes += c.minutes; listed++; } }
   return { usd, minutes, listed };
+}
+
+// ---------- the fleet's rates over time ----------
+// The chart comes from the copiers' PROGRESS lines, each placed at the time
+// its log gives it, not at the time it reaches the page: a copy opened from
+// its link draws the same curve as a copy followed from its start. A copier's
+// rate is a step: it holds from one of its lines to the next, and goes to 0
+// when the copier ends. The fleet's rate is the sum of the steps, read every
+// BUCKET_S seconds from the start of the run.
+const BUCKET_S = 5;         // the copiers report every 5 s
+const rateSteps = [];       // bucket -> the change of the fleet's rates in it {s3, hf, cr}
+const rateLast = {};        // step key (a copier Job id) -> its last step {s3, hf, cr}
+let rateEndEpoch = 0;       // the time of the newest step
+
+// The rates of `key` from `epoch` on.
+function stepRate(key, epoch, s3, hf, cr) {
+  const prev = rateLast[key] || { s3: 0, hf: 0, cr: 0 };
+  if (s3 === prev.s3 && hf === prev.hf && cr === prev.cr) return;
+  const k = Math.max(0, Math.floor((epoch - runStartEpoch) / 1000 / BUCKET_S));
+  const d = rateSteps[k] || (rateSteps[k] = { s3: 0, hf: 0, cr: 0 });
+  d.s3 += s3 - prev.s3; d.hf += hf - prev.hf; d.cr += cr - prev.cr;
+  rateLast[key] = { s3, hf, cr };
+  if (epoch > rateEndEpoch) rateEndEpoch = epoch;
+}
+
+// series = the fleet's rates from the start of the run to `endEpoch`, and
+// the peaks of the run.
+function buildSeries(endEpoch) {
+  series.length = 0; peakSpeed = 0; peakCrate = 0;
+  const endS = Math.max(0, (endEpoch - runStartEpoch) / 1000);
+  let s3 = 0, hf = 0, cr = 0;
+  series.push({ t: 0, s3, hf, cr });
+  for (let k = 0; k * BUCKET_S < endS; k++) {
+    const d = rateSteps[k];
+    if (d) { s3 += d.s3; hf += d.hf; cr += d.cr; }
+    // Sums of differences: round off the float noise around 0.
+    const p = { t: Math.min((k + 1) * BUCKET_S, endS), s3: Math.max(0, s3), hf: Math.max(0, hf), cr: Math.max(0, cr) };
+    series.push(p);
+    if (p.s3 > peakSpeed) peakSpeed = p.s3;
+    if (p.cr > peakCrate) peakCrate = p.cr;
+  }
 }
 
 // ---------- chart ----------
@@ -744,7 +894,7 @@ function drawChart() {
   // padR keeps the endpoint's halo inside the canvas.
   const padT = 14, padB = 8, padR = 10;
   const tMax = Math.max(series[series.length - 1].t, 30);
-  const vPeak = Math.max(...series.map(val)) * 1.08;
+  const vPeak = series.reduce((m, p) => Math.max(m, val(p)), 0) * 1.08;
   const step = niceStep(Math.max(vPeak, metric === "files" ? 10 : unit === "GiB/s" ? 1 : 10));
   const vTop = Math.max(step, Math.ceil(vPeak / step) * step);
   const x = (t) => (cw - padR) * (t / tMax);
@@ -824,7 +974,7 @@ function updateTip() {
     if (!chartGeom || series.length < 2) return;
     const r = c.getBoundingClientRect();
     const t = ((e.clientX - r.left) / (r.width - chartGeom.padR)) * chartGeom.tMax;
-    // Snap to the nearest sample (samples are ~1s apart and sorted by t).
+    // Snap to the nearest sample (samples are BUCKET_S apart and sorted by t).
     let lo = 0, hi = series.length - 1;
     while (hi - lo > 1) { const mid = (lo + hi) >> 1; (series[mid].t < t ? (lo = mid) : (hi = mid)); }
     hoverIdx = Math.abs(series[lo].t - t) <= Math.abs(series[hi].t - t) ? lo : hi;
@@ -853,11 +1003,13 @@ function rangeView(r) {
   return { stage, pct, stalled, s };
 }
 
+// The live view is drawn at most once a frame: a copy opened from its link
+// replays thousands of log lines in a few seconds.
 let renderQueued = false;
 function scheduleRender() {
   if (renderQueued) return;
   renderQueued = true;
-  requestAnimationFrame(() => { renderQueued = false; renderRangeMap(); renderJobs(); });
+  requestAnimationFrame(() => { renderQueued = false; updateLive(); renderRangeMap(); renderJobs(); });
 }
 
 function renderRangeMap() {
@@ -872,7 +1024,7 @@ function renderRangeMap() {
       const cls = `cell ${v.stage}${v.stalled ? " stalled" : ""}`;
       const style = v.pct != null ? ` style="--p:${v.pct}%"` : "";
       return r.jobId
-        ? `<a class="${cls}"${style} title="${title}" href="${HF}/jobs/${userNs}/${r.jobId}" target="_blank" rel="noopener"></a>`
+        ? `<a class="${cls}"${style} title="${title}" href="${HF}/jobs/${runNs}/${r.jobId}" target="_blank" rel="noopener"></a>`
         : `<span class="${cls}" title="${title}"></span>`;
     }).join("");
 }
@@ -904,7 +1056,7 @@ function renderJobs() {
   const files = heroMetric() === "files";
   // The range links to its Job; the id itself only in the tooltip (ids of one
   // run share their first characters, so a column of them tells nothing).
-  const link = (r) => `<a href="${HF}/jobs/${userNs}/${r.jobId}" target="_blank" rel="noopener" title="Job ${r.jobId}">#${r.idx}</a>`;
+  const link = (r) => `<a href="${HF}/jobs/${runNs}/${r.jobId}" target="_blank" rel="noopener" title="Job ${r.jobId}">#${r.idx}</a>`;
   const cost = (r) => (costOf(r) != null ? fmtUsd(costOf(r)) : "–");
   const time = (s) => (s.elapsed != null ? fmtDur(s.elapsed) : "–");
   // A copier's speed: live while it runs, its average once it is done.
@@ -956,7 +1108,7 @@ function renderJobs() {
   $("jobs").innerHTML = all.length ? `<thead>${head}</thead><tbody>${rows.join("")}</tbody>` : "";
   const more = all.length > JOB_ROWS ? `+ ${(all.length - JOB_ROWS).toLocaleString()} more copiers` : "";
   const planner = plannerId
-    ? `<a href="${HF}/jobs/${userNs}/${plannerId}" target="_blank" rel="noopener" title="Job ${plannerId}">planner</a> · ` +
+    ? `<a href="${HF}/jobs/${runNs}/${plannerId}" target="_blank" rel="noopener" title="Job ${plannerId}">planner</a> · ` +
       `${(plannerStage || "running").toLowerCase()} · ${fmtDur(runElapsedS())}` +
       (jobCost[plannerId] ? ` · ${fmtUsd(jobCost[plannerId].usd)}` : "")
     : "";
@@ -977,7 +1129,7 @@ function renderFleetRecap(billed) {
     if (bytes > 0) parts.push(`<b>${fmtUsd(usd / (bytes / 2 ** 40))}</b> per TiB copied`);
   }
   if (plannerId) {
-    parts.push(`<a href="${HF}/jobs/${userNs}/${plannerId}" target="_blank" rel="noopener" title="Job ${plannerId}">planner</a>`);
+    parts.push(`<a href="${HF}/jobs/${runNs}/${plannerId}" target="_blank" rel="noopener" title="Job ${plannerId}">planner</a>`);
   }
   $("jobs-h").textContent = "Copiers";
   $("jobs-sub").textContent = `${runFlavor}${billed ? (billingFinal ? " · final, from your billing" : " · from your billing, final in a minute") : ""}`;
@@ -998,8 +1150,10 @@ function renderCost() {
   const meter = $("cost-meter");
   meter.classList.add("hidden");
   if (billingState === "ok" && runCost().listed === 0) {
-    // Read, but no Job of this run is billed yet: "$0.00" would read as a fact.
-    setStat(4, null, "…", "not billed yet");
+    // Read, but no Job of this run is billed: "$0.00" would read as a fact.
+    // The billing lists the current period only: an older copy is not in it.
+    if (runDone && billingFinal) setStat(4, null, "–", "not in this billing period");
+    else setStat(4, null, "…", "not billed yet");
   } else if (billingState === "ok") {
     const { usd } = runCost();
     const sub = !runDone
@@ -1047,8 +1201,6 @@ function updateLive() {
   // over-counts — copiers don't each span the full wall-clock.)
   const avgMiB = elapsed > 0 ? bytes / 2 ** 20 / elapsed : 0;
   const avgCrate = elapsed > 0 ? committedFiles / elapsed : 0;
-  if (s3Speed > peakSpeed) peakSpeed = s3Speed;
-  if (commitRate > peakCrate) peakCrate = commitRate;
 
   // Fleet count, top right.
   const counts = { running: 0, done: 0, failed: 0, canceled: 0, pending: 0 };
@@ -1064,6 +1216,9 @@ function updateLive() {
   // report). Live rates are 0 from here on, which would read as a stall, so
   // the readout switches to averages and the chart stops at the real end.
   const copyDone = runDone || (planDone && rangesCut > 0 && counts.done === rangesCut);
+  // The chart runs to the run's now, or to the last change of rate once the
+  // copy is done.
+  buildSeries(copyDone ? Math.max(rateEndEpoch, runStartEpoch) : runNowEpoch());
   $("fleet").innerHTML = rangesCut
     ? `<b>${counts.done}</b> done · <b>${counts.running}</b> running` +
       (counts.pending ? ` · <b>${counts.pending}</b> ${runDone ? "not started" : "waiting"}` : "") +
@@ -1156,7 +1311,7 @@ function updateLive() {
     // copier commits once per --commit-gib, so the fleet's rate drops to 0
     // between commits, and every copier starts with a backlog.
     if (committedFiles > lastCommitted) { lastCommitted = committedFiles; lastCommitMs = performance.now(); }
-    const sinceCommitS = (performance.now() - Math.max(lastCommitMs, runStartMs)) / 1000;
+    const sinceCommitS = (performance.now() - lastCommitMs) / 1000;
     const behind = !runDone && sinceCommitS > COMMIT_STALL_S && backlog > 0 && (s3Speed > 0 || hfSpeed > 0);
     show("commits");
     $("pl-committed").style.width = `${cPct.toFixed(1)}%`;
@@ -1172,13 +1327,6 @@ function updateLive() {
   }
   $("ranges-h").textContent = rangesCut ? `${rangesCut.toLocaleString()} key ranges` : "Key ranges";
   $("ranges-sub").textContent = rangesCut && planDone ? `≈ ${fmtData(planTotalBytes / rangesCut)} each` : rangesCut && !runDone ? "listing…" : "";
-
-  // Append at ~1s resolution; t is monotonic so the line only advances left→right.
-  if (!copyDone) {
-    const last = series[series.length - 1];
-    if (!last || elapsed - last.t >= 1) series.push({ t: elapsed, s3: s3Speed, hf: hfSpeed, cr: commitRate });
-    else { last.s3 = s3Speed; last.hf = hfSpeed; last.cr = commitRate; }
-  }
   drawChart();
 }
 
@@ -1226,11 +1374,12 @@ function copiedLine(note = "", stopped = false) {
     ? `<b>${committed.toLocaleString()}</b> files committed · <b>${fmtSize(bytes)}</b> read in <b>${fmtDur(runElapsedS())}</b>`
     : `<b>${files.toLocaleString()}</b> files · <b>${fmtSize(bytes)}</b> in <b>${fmtDur(runElapsedS())}</b>`;
   return `<p>${head}${already}${note}` +
-    `${url ? ` · <a href="${url}" target="_blank" rel="noopener">Open the bucket</a>` : ""}</p>`;
+    `${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">Open the bucket</a>` : ""}</p>`;
 }
 
-function finishRun(r) {
-  runDone = true; runEndMs = performance.now();
+// `endEpoch`: the time of the PLAN_RESULT line.
+function finishRun(r, endEpoch) {
+  runDone = true; runEndEpoch = endEpoch || hubNow();
   hide("stop");
   const ok = !r.failed && !r.canceled && r.verified !== false;
   $("live").classList.add("done");
@@ -1249,7 +1398,7 @@ function finishRun(r) {
   banner.classList.toggle("fail", !ok);
   banner.innerHTML = `<div class="t">${title}</div>` + copiedLine(checked) + verifyFailure(r, verifyResult) + verifyAdded(verifyResult);
   finishBilling();
-  updateLive(); scheduleRender();
+  scheduleRender();
 }
 
 // ---------- stop ----------
@@ -1261,11 +1410,28 @@ let runLabel = "";   // the hf-s3ream-run label of this run's Jobs
 let stopping = null; // the stop in progress (a promise): it runs once
 const STOP_POLL_MS = 3000;
 const STOP_ROUNDS = 40; // ~2 min, far more than a canceled Job needs to end
-// A copier's log reaches the page a few seconds after it is written: once
-// every Job has ended, the final view waits this long at most for the last
-// lines, or its tallies would be older than the figures that follow them.
-const STOP_LOGS_MS = 30_000;
+// A copier's log reaches the page a few seconds after it is written, and a
+// copy opened from its address reads its copiers' logs after its planner's:
+// once the run has ended, the final view waits this long at most for the
+// copiers' last lines, or its tallies would be older than the figures that
+// follow them.
+const COPIER_LOGS_MS = 30_000;
 const copierFollows = {}; // copier job id -> its followCopier promise
+const copierReplays = new Set(); // copiers already ended when the page opened the copy
+const REPLAYS_MS = 5 * 60_000;
+async function copierLogsRead() {
+  const ids = Object.keys(copierFollows);
+  // A replay ends by itself, with the copier's whole log; a stream that hangs
+  // does not hold the final view past REPLAYS_MS.
+  await Promise.race([
+    Promise.allSettled(ids.filter((id) => copierReplays.has(id)).map((id) => copierFollows[id])),
+    new Promise((res) => setTimeout(res, REPLAYS_MS)),
+  ]);
+  await Promise.race([
+    Promise.allSettled(ids.map((id) => copierFollows[id])),
+    new Promise((res) => setTimeout(res, COPIER_LOGS_MS)),
+  ]);
+}
 
 // The Jobs of this run (`active`: only those not ended yet), from the label
 // filter, which pages by 100.
@@ -1273,7 +1439,7 @@ async function listRunJobs(active) {
   const q = new URLSearchParams({ label: `hf-s3ream-run=${runLabel}` });
   if (active) { q.append("stage", "RUNNING"); q.append("stage", "SCHEDULING"); }
   const jobs = [];
-  let url = `${HF}/api/jobs/${encodeURIComponent(userNs)}?${q}`;
+  let url = `${HF}/api/jobs/${encodeURIComponent(runNs)}?${q}`;
   while (url) {
     const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -1287,6 +1453,8 @@ async function listRunJobs(active) {
 // Stop the whole copy, then show how it ended. Also run when the planner
 // ends CANCELED on its own — canceled from the Jobs page, say.
 function stopCopy() {
+  // After PLAN_RESULT the copy has ended: the final view comes from it.
+  if (planResult) return Promise.resolve();
   stopping ||= (async () => {
     $("stop-confirm").classList.add("hidden");
     $("stop-ask").disabled = true;
@@ -1297,13 +1465,15 @@ function stopCopy() {
     if (demo) {
       for (const s of Object.values(copierState)) if (!TERMINAL.includes(s.stage.toUpperCase())) s.stage = "CANCELED";
     } else {
-      await cancelJob(plannerId);
+      // A planner already ended (canceled from the Jobs page, or a stopped
+      // copy opened from its address) needs no cancel.
+      if (!TERMINAL.includes(String(plannerStage).toUpperCase())) await cancelJob(runNs, plannerId);
       for (let round = 0; round < STOP_ROUNDS; round++) {
         try { left = await listRunJobs(true); } catch (e) { console.warn("stop:", e.message); left = null; }
         if (left && left.length === 0) break;
         if (left) {
           setPlan(`Stopping: canceling <b>${left.length}</b> Job${left.length > 1 ? "s" : ""} still running…`);
-          await Promise.all(left.map((j) => cancelJob(j.id)));
+          await Promise.all(left.map((j) => cancelJob(runNs, j.id)));
         }
         await new Promise((res) => setTimeout(res, STOP_POLL_MS));
       }
@@ -1314,10 +1484,7 @@ function stopCopy() {
         for (const j of await listRunJobs(false)) if (copierState[j.id] && j.status) copierState[j.id].stage = j.status.stage;
       } catch (e) { console.warn("stop:", e.message); }
       setPlan("Stopping: reading the last copier logs…");
-      await Promise.race([
-        Promise.allSettled(Object.values(copierFollows)),
-        new Promise((res) => setTimeout(res, STOP_LOGS_MS)),
-      ]);
+      await copierLogsRead();
     }
     finishStopped(left);
   })();
@@ -1327,11 +1494,12 @@ function stopCopy() {
 // The terminal view of a stopped copy. `left`: Jobs of the run that did not
 // end (0 when all did, null when unknown).
 function finishStopped(left) {
-  runDone = true; runEndMs = performance.now();
+  runDone = true; runEndEpoch = lastLogEpoch || hubNow();
   hide("stop");
-  for (const s of Object.values(copierState)) {
+  for (const [id, s] of Object.entries(copierState)) {
     s.speed = 0; s.hf = 0; s.crate = 0; s.zeroTicks = 0;
     s.shards = 0; s.fack = 0; s.finS = null; s.tailR = null;
+    stepRate(id, s.lastAt || runEndEpoch, 0, 0, 0);
   }
   const done = Object.values(ranges).filter((r) => rangeView(r).stage === "completed").length;
   $("live").classList.add("done", "stopped");
@@ -1350,7 +1518,7 @@ function finishStopped(left) {
       : left ? `<p class="errtxt">${left} Job${left > 1 ? "s" : ""} did not stop: cancel ${left > 1 ? "them" : "it"} on your ${jobsPage}.</p>`
       : `<p class="errtxt">Could not check that every Job has stopped: look at your ${jobsPage}.</p>`);
   finishBilling();
-  updateLive(); scheduleRender();
+  scheduleRender();
 }
 
 $("stop-ask").onclick = () => {
@@ -1365,16 +1533,39 @@ $("stop-no").onclick = () => {
 };
 $("stop-yes").onclick = () => { stopCopy(); };
 
-// Follow one copier's own log for LISTING/PROGRESS/DONE → aggregate graph + range map.
-function followCopier(jobId) {
-  copierFollows[jobId] = followJob(jobId, (line) => {
-    if (copierState[jobId] && copierState[jobId].stage === "scheduling") {
-      copierState[jobId].stage = "running"; scheduleRender();
-    }
+// Copiers already ended when the page opened a copy replay their whole log,
+// then close: a few at a time, not a hundred streams at once.
+const REPLAY_AT_ONCE = 8;
+let replaying = 0;
+const replayQueue = [];
+function replayLimited(read) {
+  return new Promise((resolve) => {
+    const run = () => {
+      replaying++;
+      const done = () => { replaying--; resolve(); const next = replayQueue.shift(); if (next) next(); };
+      read().then(done, done);
+    };
+    if (replaying < REPLAY_AT_ONCE) run(); else replayQueue.push(run);
+  });
+}
+
+// Follow one copier's own log for LISTING/PROGRESS/DONE → aggregate graph +
+// range map. `ended`: its terminal stage, when the page knows it already.
+function followCopier(jobId, ended) {
+  const signal = runAbort.signal;
+  const read = () => followJob(runNs, jobId, (line, at) => {
+    const cs = copierState[jobId];
+    if (!cs) return;
+    noteLogTime(at);
+    if (!(cs.lastAt >= at)) cs.lastAt = at; // the time of its newest line
+    if (cs.stage === "scheduling") { cs.stage = "running"; scheduleRender(); }
     if (line.startsWith("PROGRESS ")) {
+      // A reconnect replays the log from its start: a line already read
+      // changes nothing (it would rewind the copier, and count its flat
+      // ticks twice).
+      if (at <= (cs.progAt || 0)) return;
       try {
-        const p = JSON.parse(line.slice(9));
-        const prev = copierState[jobId] || {};
+        const p = marker(line, ["phase"]);
         // Committing files counts as progress: tiny-file runs read well below
         // 1 MiB/s, so byte rates alone would flag a live copier as stalled.
         // A finalize within its budget also counts — it moves no tracked
@@ -1385,7 +1576,8 @@ function followCopier(jobId) {
         if (p.hf_mibps_5s != null) hasHf = true;
         if (p.committed != null) hasCommit = true;
         copierState[jobId] = {
-          ...prev,
+          ...cs,
+          progAt: at,
           files: p.files, bytes: p.bytes_done,
           speed: p.mibps_5s, hf: p.hf_mibps_5s || 0,
           committed: p.committed, crate: p.committed_fps_5s || 0,
@@ -1396,55 +1588,72 @@ function followCopier(jobId) {
           finS: p.finalizing_s, finB: p.finalize_budget_s,
           tailR: p.tail_read, tailSz: p.tail_size,
           retries: (p.s3_part_retries || 0) + (p.file_retries || 0),
-          zeroTicks: flat ? (prev.zeroTicks || 0) + 1 : 0,
+          zeroTicks: flat ? (cs.zeroTicks || 0) + 1 : 0,
         };
-        updateLive(); scheduleRender();
+        stepRate(jobId, at, p.mibps_5s || 0, p.hf_mibps_5s || 0, p.committed_fps_5s || 0);
+        scheduleRender();
       } catch {}
     } else if (line.startsWith("LISTING ")) {
       try {
-        const l = JSON.parse(line.slice(8));
-        copierState[jobId] = { ...copierState[jobId], skipped: l.skipped_existing || 0, skippedBytes: l.skipped_existing_bytes || 0 };
-        updateLive(); scheduleRender();
+        const l = marker(line);
+        copierState[jobId] = { ...cs, skipped: l.skipped_existing || 0, skippedBytes: l.skipped_existing_bytes || 0 };
+        scheduleRender();
       } catch {}
     } else if (line.startsWith("DONE ")) {
       try {
-        const d = JSON.parse(line.slice(5));
+        const d = marker(line);
         copierState[jobId] = {
           // The last PROGRESS line is up to 5 s old: files finished after it
           // count only from here (#23).
-          ...copierState[jobId], files: d.files != null ? d.files : copierState[jobId]?.files,
+          ...cs, files: d.files != null ? d.files : cs.files,
           bytes: d.bytes, speed: 0, hf: 0, crate: 0, zeroTicks: 0,
           skipped: d.skipped_existing || 0, skippedBytes: d.skipped_existing_bytes || 0,
           shards: 0, fack: 0, finS: null, tailR: null, tailSz: null,
-          committed: d.committed != null ? d.committed : copierState[jobId]?.committed,
+          committed: d.committed != null ? d.committed : cs.committed,
         };
-        updateLive(); scheduleRender();
+        stepRate(jobId, at, 0, 0, 0);
+        scheduleRender();
       } catch {}
     }
-  }).then((st) => {
-    if (copierState[jobId]) {
-      copierState[jobId].stage = st || "completed";
-      copierState[jobId].speed = 0; copierState[jobId].hf = 0; copierState[jobId].crate = 0; copierState[jobId].zeroTicks = 0;
+  }, { signal, ended }).then((st) => {
+    if (signal.aborted) return;
+    const cs = copierState[jobId];
+    if (cs) {
+      cs.stage = st || "completed";
+      cs.speed = 0; cs.hf = 0; cs.crate = 0; cs.zeroTicks = 0;
       // A dead job holds no pending metadata — don't let stale gauges linger
       // in the fleet sums (an ERROR'd copier never reports them back to 0).
-      copierState[jobId].shards = 0; copierState[jobId].fack = 0;
-      copierState[jobId].finS = null; copierState[jobId].tailR = null;
+      cs.shards = 0; cs.fack = 0;
+      cs.finS = null; cs.tailR = null;
+      // A copier that ended without DONE (failed, canceled) stops at its last line.
+      stepRate(jobId, cs.lastAt || hubNow(), 0, 0, 0);
     }
-    updateLive(); scheduleRender();
+    scheduleRender();
   });
+  if (ended) copierReplays.add(jobId);
+  copierFollows[jobId] = ended ? replayLimited(read) : read();
 }
 
-// Clear the previous run's state and terminal look.
+// Clear the previous run's state and terminal look. The follows of the
+// previous run stop: their late lines must not land in this one.
 function resetLive() {
+  runAbort.abort(); runAbort = new AbortController();
+  replayQueue.length = 0;
   series.length = 0;
+  rateSteps.length = 0;
+  for (const k in rateLast) delete rateLast[k];
+  rateEndEpoch = 0;
   for (const k in copierState) delete copierState[k];
   for (const k in copierFollows) delete copierFollows[k];
+  copierReplays.clear();
   for (const k in ranges) delete ranges[k];
   planTotalFiles = 0; planTotalBytes = 0; rangesCut = 0; planDone = false; pausedNote = "";
   rangesSeen.clear();
   hasHf = false; hasCommit = false; hoverIdx = null; peakSpeed = 0; peakCrate = 0;
-  lastCommitted = 0; lastCommitMs = 0;
-  runDone = false; verifyResult = null; runEndMs = 0; plannerId = null; plannerStage = null;
+  lastCommitted = 0; lastCommitMs = performance.now();
+  runDone = false; verifyResult = null; plannerId = null; plannerStage = null;
+  planResult = null; planResultEpoch = 0;
+  runStartEpoch = 0; runEndEpoch = 0; lastLogEpoch = 0;
   metricChoice = null; stopBilling(); billingState = "off"; billingFinal = false;
   runLabel = ""; stopping = null;
   hide("stop"); $("stop-confirm").classList.add("hidden");
@@ -1455,6 +1664,132 @@ function resetLive() {
   document.querySelector(".kicker .dot")?.classList.remove("ok", "err", "warn");
   $("jobs").innerHTML = ""; $("jobs-more").innerHTML = ""; $("rangemap").innerHTML = "";
   $("chart-tip").classList.add("hidden"); hide("commits");
+}
+
+// ---------- a copy on the page ----------
+// Started here (Run copy) or opened from its address (?run=…), a copy shows
+// the same way: the page reads the planner's log from its first line, and
+// the log of each copier the planner names.
+const RUN_LABEL = "hf-s3ream-run";
+// The plan's estimate, on the planner Job: a page that opens the copy later
+// shows it too. In micro-USD, as the billing counts: digits only, a label
+// value that needs no escaping.
+const ESTIMATE_LABEL = "hf-s3ream-estimate-micro-usd";
+
+// Show a new copy. `estimate`: {usd, usdNum} of the plan, or null.
+function startRunView({ ns, flavor, dst, estimate, startEpoch }) {
+  $("run").disabled = true; $("analyze").disabled = true;
+  show("live");
+  resetLive();
+  billingState = "pending"; // until the first read answers
+  runNs = ns; runFlavor = flavor; runDst = dst; runEstimate = estimate;
+  runStartEpoch = startEpoch;
+  setKicker("Copying…");
+  scheduleRender();
+}
+
+// Read the planner's log until its Job ends, then show how the copy ended.
+// `ended`: copier Job id -> its terminal stage, for the copiers already ended.
+async function followRun(ended = {}) {
+  const signal = runAbort.signal;
+  if (!TERMINAL.includes(String(plannerStage).toUpperCase())) show("stop");
+  // The billing lists the Jobs of the user's own account: an organization's
+  // copy has no cost there.
+  if (runNs === userNs) startBilling(); else billingState = "unavailable";
+  let lines = 0;
+  const stage = await followJob(runNs, plannerId, (line, at) => {
+    lines++;
+    noteLogTime(at);
+    // After PLAN_RESULT, a replayed log could only rewind the view.
+    if (planResult) return;
+    if (line.startsWith("PLANNING ")) {
+      try { const p = marker(line); pausedNote = ""; setPlan(`Planner listing… <b>${(p.listed || 0).toLocaleString()}</b> objects · <b>${p.ranges || 0}</b> ranges · ${fmtSize(p.bytes || 0)}`); } catch {}
+    } else if (line.startsWith("RANGE ")) {
+      try {
+        const r = marker(line);
+        if (!Number.isInteger(r.idx) || rangesSeen.has(r.idx)) return;
+        rangesSeen.add(r.idx);
+        rangesCut++; planTotalFiles += r.files || 0; planTotalBytes += r.bytes || 0;
+        ranges[r.idx] = { ...ranges[r.idx], idx: r.idx, files: r.files || 0, bytes: r.bytes || 0 };
+        scheduleRender();
+      } catch {}
+    } else if (line.startsWith("COPIER ")) {
+      try {
+        const c = marker(line, ["job_id"]);
+        if (JOB_ID_RE.test(c.job_id || "") && Number.isInteger(c.idx) && !copierState[c.job_id]) {
+          // A respawn re-points the range at its new copier attempt.
+          ranges[c.idx] = { ...ranges[c.idx], idx: c.idx, jobId: c.job_id, attempts: c.attempt || 1 };
+          copierState[c.job_id] = { idx: c.idx, stage: ended[c.job_id] || "scheduling" };
+          scheduleRender(); followCopier(c.job_id, ended[c.job_id]);
+        }
+      } catch {}
+    } else if (line.includes("back-pressure")) {
+      pausedNote = "⏸ max in-flight reached — pausing listing"; renderPlan();
+    } else if (line.startsWith("PLAN_DONE ")) {
+      try { const d = marker(line); planDone = true; planTotalFiles = d.files || planTotalFiles; planTotalBytes = d.bytes || planTotalBytes; pausedNote = ""; setPlan(`Plan complete: <b>${d.ranges}</b> ranges · <b>${(d.files || 0).toLocaleString()}</b> files · ${fmtSize(d.bytes || 0)} — copying…`); scheduleRender(); } catch {}
+    } else if (line.startsWith("VERIFYING ")) {
+      try { const v = marker(line); pausedNote = ""; setKicker("Verifying…"); setPlan(`Copy done — verifying the destination… <b>${fmtCount(v.dest_files)}</b> / ${fmtCount(v.planned_files)} files listed`); } catch {}
+    } else if (line.startsWith("VERIFY ")) {
+      try {
+        // Its lists, item by item: the failed ranges, the first paths.
+        const raw = JSON.parse(line.slice(7));
+        verifyResult = {
+          ...marker(line, ["error"]),
+          failed_ranges: Array.isArray(raw.failed_ranges) ? raw.failed_ranges.filter(Number.isInteger) : [],
+          sample: Array.isArray(raw.sample) ? raw.sample.filter((x) => typeof x === "string") : [],
+        };
+      } catch {}
+    } else if (line.startsWith("PLAN_STOPPED ")) {
+      try {
+        const s = marker(line);
+        pausedNote = "";
+        setKicker("Stopping…");
+        setPlan(`Stopping: the planner canceled <b>${s.canceled}</b> running copier${s.canceled === 1 ? "" : "s"}…`);
+      } catch {}
+    } else if (line.startsWith("PLAN_RESULT ")) {
+      try {
+        const r = marker(line);
+        const bad = r.failed ? ` · <b class="errtxt">${r.failed} failed</b>` : "";
+        const canceled = r.canceled ? ` · <b class="errtxt">${r.canceled} canceled</b>` : "";
+        const ret = r.retried ? ` · ${r.retried} retried` : "";
+        setPlan(`Done: <b>${r.completed}</b>/${r.ranges} ranges completed${bad}${canceled}${ret}.`);
+        setKicker(r.failed || r.canceled ? "Done — with failures" : r.verified === false ? "Done — destination check failed" : "Done");
+        planResult = r; planResultEpoch = at; runEndEpoch = at;
+        // The copy has ended: nothing left to stop.
+        hide("stop");
+      } catch {}
+    }
+  }, { signal });
+  if (signal.aborted) return;
+  plannerStage = stage;
+  const plannerLink = `<a href="${HF}/jobs/${runNs}/${plannerId}" target="_blank" rel="noopener">planner</a>`;
+  if (planResult) {
+    // The copiers' last lines, before the tallies of the final view.
+    await copierLogsRead();
+    if (!signal.aborted) finishRun(planResult, planResultEpoch);
+  } else if (stopping || (stage === "CANCELED" && lines)) {
+    // A canceled planner — the Stop button, even before the planner's first
+    // line, or a cancel on the Jobs page — stops the whole copy: make sure no
+    // Job of it is left, and say so.
+    await stopCopy();
+  } else if (!lines) {
+    // Nothing to show: the planner ended before its first line, or its log
+    // is gone.
+    runEndEpoch = runStartEpoch; // nothing ran: the clock stays at 0
+    hide("live"); stopBilling(); setKicker("Ready");
+    const old = Date.now() - runStartEpoch > 86_400_000 ? " HF Jobs keeps the logs about 30 days." : "";
+    $("form-msg").innerHTML = `The ${plannerLink} of this copy ended <b>${esc(String(stage).toLowerCase())}</b>, and its log is empty.${old}`;
+    $("form-msg").className = "msg err";
+  } else {
+    // A planner that ends without PLAN_RESULT (timeout, crash): the copy
+    // ended there, and the cost polling stops after its last minute is billed.
+    runEndEpoch = lastLogEpoch || hubNow();
+    hide("stop"); finishBilling();
+    pausedNote = "";
+    setKicker("Ended — no result");
+    setPlan(`The ${plannerLink} ended <b>${esc(String(stage).toLowerCase())}</b> before its result: see its log.`);
+    scheduleRender();
+  }
 }
 
 $("run").onclick = async () => {
@@ -1468,19 +1803,12 @@ $("run").onclick = async () => {
   $("form-msg").textContent = ""; $("form-msg").className = "msg";
   const secrets = collectSecrets();
 
-  $("run").disabled = true; $("analyze").disabled = true;
-  show("live");
-  resetLive();
-  billingState = "pending"; // until the first read answers
-  runFlavor = flavor; runDst = dst;
   // The plan's estimate, while the settings launched are that plan and its
   // size is known; none for a plan changed by hand or a listing cut short.
   const lp = lastPlan && lastPlan.src === src ? lastPlan.plan : null;
-  runEstimate = lp && !lp.partial && lp.usd != null && settingsArePlan(lp, flavor, rangeGib, inflight)
+  const estimate = lp && !lp.partial && lp.usd != null && settingsArePlan(lp, flavor, rangeGib, inflight)
     ? { usd: fmtEstimate(lp.usd), usdNum: lp.usd } : null;
-  runStartMs = performance.now(); runStartEpoch = Date.now();
-  setKicker("Copying…");
-  updateLive();
+  startRunView({ ns: userNs, flavor, dst, estimate, startEpoch: hubNow() });
 
   runLabel = `s3ream-${Date.now().toString(36)}`;
   const extra = [
@@ -1494,84 +1822,85 @@ $("run").onclick = async () => {
     "--run-label", runLabel,
   ];
   if ($("skip-existing").checked) extra.push("--skip-existing");
+  // The planner carries the run label like its copiers: the whole run is one list.
+  const labels = { [RUN_LABEL]: runLabel };
+  if (estimate) labels[ESTIMATE_LABEL] = String(Math.round(estimate.usdNum * 1e6));
 
   try {
-    // The planner runs on cheap cpu-basic — it only lists + orchestrates. It
-    // carries the run label like its copiers: the whole run is one list.
-    plannerId = await runJob({
-      src, dst, extra, flavor: PLANNER_FLAVOR, timeoutSeconds, secrets,
-      labels: { "hf-s3ream-run": runLabel },
-    });
-    plannerStage = "running";
-    show("stop");
-    startBilling();
-    setPlan(`Planner <a href="${HF}/jobs/${userNs}/${plannerId}" target="_blank" rel="noopener">${plannerId}</a> starting…`);
-
-    plannerStage = await followJob(plannerId, (line) => {
-      // After PLAN_RESULT, a replayed log could only rewind the view.
-      if (runDone) return;
-      if (line.startsWith("PLANNING ")) {
-        try { const p = JSON.parse(line.slice(9)); pausedNote = ""; setPlan(`Planner listing… <b>${(p.listed || 0).toLocaleString()}</b> objects · <b>${p.ranges || 0}</b> ranges · ${fmtSize(p.bytes || 0)}`); } catch {}
-      } else if (line.startsWith("RANGE ")) {
-        try {
-          const r = JSON.parse(line.slice(6));
-          if (rangesSeen.has(r.idx)) return;
-          rangesSeen.add(r.idx);
-          rangesCut++; planTotalFiles += r.files || 0; planTotalBytes += r.bytes || 0;
-          ranges[r.idx] = { ...ranges[r.idx], idx: r.idx, files: r.files || 0, bytes: r.bytes || 0 };
-          if (!planDone) updateLive();
-          scheduleRender();
-        } catch {}
-      } else if (line.startsWith("COPIER ")) {
-        try {
-          const c = JSON.parse(line.slice(7));
-          if (c.job_id && !copierState[c.job_id]) {
-            // A respawn re-points the range at its new copier attempt.
-            ranges[c.idx] = { ...ranges[c.idx], idx: c.idx, jobId: c.job_id, attempts: c.attempt || 1 };
-            copierState[c.job_id] = { idx: c.idx, stage: "scheduling" };
-            scheduleRender(); followCopier(c.job_id);
-          }
-        } catch {}
-      } else if (line.includes("back-pressure")) {
-        pausedNote = "⏸ max in-flight reached — pausing listing"; renderPlan();
-      } else if (line.startsWith("PLAN_DONE ")) {
-        try { const d = JSON.parse(line.slice(10)); planDone = true; planTotalFiles = d.files || planTotalFiles; planTotalBytes = d.bytes || planTotalBytes; pausedNote = ""; setPlan(`Plan complete: <b>${d.ranges}</b> ranges · <b>${(d.files || 0).toLocaleString()}</b> files · ${fmtSize(d.bytes || 0)} — copying…`); updateLive(); } catch {}
-      } else if (line.startsWith("VERIFYING ")) {
-        try { const v = JSON.parse(line.slice(10)); pausedNote = ""; setKicker("Verifying…"); setPlan(`Copy done — verifying the destination… <b>${fmtCount(v.dest_files)}</b> / ${fmtCount(v.planned_files)} files listed`); } catch {}
-      } else if (line.startsWith("VERIFY ")) {
-        try { verifyResult = JSON.parse(line.slice(7)); } catch {}
-      } else if (line.startsWith("PLAN_STOPPED ")) {
-        try {
-          const s = JSON.parse(line.slice(13));
-          pausedNote = "";
-          setKicker("Stopping…");
-          setPlan(`Stopping: the planner canceled <b>${s.canceled}</b> running copier${s.canceled === 1 ? "" : "s"}…`);
-        } catch {}
-      } else if (line.startsWith("PLAN_RESULT ")) {
-        try {
-          const r = JSON.parse(line.slice(12));
-          const bad = r.failed ? ` · <b class="errtxt">${r.failed} failed</b>` : "";
-          const canceled = r.canceled ? ` · <b class="errtxt">${r.canceled} canceled</b>` : "";
-          const ret = r.retried ? ` · ${r.retried} retried` : "";
-          setPlan(`Done: <b>${r.completed}</b>/${r.ranges} ranges completed${bad}${canceled}${ret}.`);
-          setKicker(r.failed || r.canceled ? "Done — with failures" : r.verified === false ? "Done — destination check failed" : "Done");
-          finishRun(r);
-        } catch {}
-      }
-    });
-    // A canceled planner — the Stop button, or a cancel on the Jobs page —
-    // stops the whole copy: make sure no Job of it is left, and say so.
-    if (!runDone && plannerStage === "CANCELED") await stopCopy();
-    // A planner that ends without PLAN_RESULT (timeout, crash) still stops
-    // the cost polling after its last minute is billed.
-    if (!runDone) { hide("stop"); finishBilling(); }
-    scheduleRender();
+    // The planner runs on cheap cpu-basic — it only lists + orchestrates.
+    const job = await runJob({ src, dst, extra, flavor: PLANNER_FLAVOR, timeoutSeconds, secrets, labels });
+    plannerId = job.id; plannerStage = "running";
+    if (job.createdAt) runStartEpoch = job.createdAt;
   } catch (e) {
-    stopBilling(); hide("stop");
-    $("plan-status").insertAdjacentHTML("beforeend", `<div class="msg err">planner launch failed: ${e.message}</div>`);
+    hide("stop");
+    $("plan-status").insertAdjacentHTML("beforeend", `<div class="msg err">planner launch failed: ${esc(e.message)}</div>`);
+    $("analyze").disabled = false;
+    return;
   }
+  setRunAddress(`${runNs}/${plannerId}`, true);
+  setPlan(`Planner <a href="${HF}/jobs/${runNs}/${plannerId}" target="_blank" rel="noopener">${plannerId}</a> starting…`);
+  await followRun();
   $("analyze").disabled = false;
 };
+
+// Show the copy that `ref` names (namespace/planner Job id): the copy of an
+// address, after the sign-in.
+async function attachRun(ref) {
+  $("run").disabled = true; $("analyze").disabled = true;
+  const fail = (html) => { $("form-msg").innerHTML = html; $("form-msg").className = "msg err"; $("analyze").disabled = false; };
+  const r = parseRunRef(ref);
+  if (!r) return fail(`The address names no copy: <code>run=${esc(ref)}</code> must be <code>namespace/planner-job-id</code>.`);
+  let job;
+  try {
+    job = await getJob({ accessToken: token, namespace: r.ns, jobId: r.id });
+  } catch (e) {
+    return fail(`Cannot open the copy <code>${esc(ref)}</code>: ${esc(e.message)}. Is it a Job of your account?`);
+  }
+  const cmd = job.command || [];
+  const label = job.labels && job.labels[RUN_LABEL];
+  if (!cmd.includes("--plan") || !label) return fail(`The Job <code>${esc(ref)}</code> is not the planner of an hf-s3ream copy.`);
+  setRunAddress(ref, false);
+  fillForm(job);
+  const arg = (flag) => { const i = cmd.indexOf(flag); return i >= 0 ? cmd[i + 1] : null; };
+  const usd = parseInt((job.labels || {})[ESTIMATE_LABEL], 10) / 1e6;
+  startRunView({
+    ns: r.ns, flavor: arg("--copier-flavor") || "", dst: cmd[2] || "",
+    estimate: usd > 0 ? { usd: fmtEstimate(usd), usdNum: usd } : null,
+    startEpoch: Date.parse(job.createdAt) || Date.now(),
+  });
+  plannerId = job.id; plannerStage = (job.status && job.status.stage) || null; runLabel = label;
+  setPlan(`Planner <a href="${HF}/jobs/${runNs}/${plannerId}" target="_blank" rel="noopener">${plannerId}</a> · reading its log…`);
+  // The copiers already ended: their logs are read a few at a time.
+  const ended = {};
+  try {
+    for (const j of await listRunJobs(false)) {
+      const st = j.status && j.status.stage;
+      if (TERMINAL.includes(st)) ended[j.id] = st;
+    }
+  } catch (e) { console.warn("attach:", e.message); }
+  await followRun(ended);
+  $("analyze").disabled = false;
+}
+
+// The form shows the copy on the page, as after Run: its source, destination
+// and settings. The AWS keys are not in the Job: to run the copy again, enter
+// them and Analyze.
+function fillForm(job) {
+  const cmd = job.command || [];
+  const arg = (flag) => { const i = cmd.indexOf(flag); return i >= 0 ? cmd[i + 1] : null; };
+  $("src").value = cmd[1] || "";
+  $("dst").value = cmd[2] || "";
+  $("public").checked = cmd.includes("--no-sign-request");
+  applySourceMode();
+  $("skip-existing").checked = cmd.includes("--skip-existing");
+  const flavor = arg("--copier-flavor");
+  if (flavor && [...$("flavor").options].some((o) => o.value === flavor)) $("flavor").value = flavor;
+  if (arg("--range-gib")) $("rangegib").value = arg("--range-gib");
+  if (arg("--max-inflight")) $("inflight").value = arg("--max-inflight");
+  const timeoutS = job.timeout || job.timeoutSeconds;
+  if (timeoutS) $("timeout").value = `${Math.ceil(timeoutS / 3600)}h`;
+  $("region").value = (job.environment && job.environment.AWS_REGION) || "";
+}
 
 // ---------- demo mode ----------
 // ?demo — a big-file copy; &files — a commit-bound one (many small files);
@@ -1585,7 +1914,7 @@ function startDemo() {
   demo = true;
   // The form too, so its controls can be exercised without signing in.
   hide("signin"); show("form"); show("live");
-  userNs = "demo";
+  userNs = "demo"; runNs = userNs;
   const q = new URLSearchParams(location.search);
   const small = q.has("files"), stallDemo = q.has("stall"), doneDemo = q.has("done");
   if (q.has("analyze")) {
@@ -1627,20 +1956,21 @@ function startDemo() {
   billingState = "ok";
   $("live-details").open = true; // demo showcases the full instrument
   setPlan(`Plan complete: <b>${N}</b> ranges · <b>${planTotalFiles.toLocaleString()}</b> files · ${fmtSize(planTotalBytes)} — copying…`);
-  // Back-date history so the chart opens with a real line.
+  // Back-date history so the chart opens with a real line: the steps of one
+  // stand-in copier until now, then the copiers' own steps.
   const HIST = small ? 2160 : 900;
-  runStartMs = performance.now() - HIST * 1000; runStartEpoch = Date.now() - HIST * 1000;
+  runStartEpoch = Date.now() - HIST * 1000;
   for (let t = 0; t < HIST; t += 3) {
     const ramp = Math.min(1, t / 60);
     const s3 = small ? ramp * (420 + 90 * Math.sin(t / 50)) : ramp * (16000 + 4500 * Math.sin(t / 80) + 1500 * Math.sin(t / 13));
     const cr = small ? ramp * (600 + 120 * Math.sin(t / 45) + 40 * Math.sin(t / 7)) : ramp * (40 + 12 * Math.sin(t / 60));
-    series.push({ t, s3, hf: s3 * 0.94, cr });
-    peakSpeed = Math.max(peakSpeed, s3); peakCrate = Math.max(peakCrate, cr);
+    stepRate("history", runStartEpoch + t * 1000, s3, s3 * 0.94, cr);
   }
+  stepRate("history", Date.now(), 0, 0, 0);
   const stage = (i) => (small ? "running" : i < 6 ? "COMPLETED" : i < 18 ? "running" : "scheduling");
   const tick = () => {
     if (runDone) return; // stopped: the view is final
-    const now = (performance.now() - runStartMs) / 1000;
+    const now = (Date.now() - runStartEpoch) / 1000;
     for (let i = 0; i < N; i++) {
       const st = stage(i);
       const id = ranges[i].jobId;
@@ -1670,10 +2000,11 @@ function startDemo() {
         cs.zeroTicks = stalled ? (cs.zeroTicks || 0) + 1 : 0;
         cs.finS = null; cs.inflightN = 24; cs.shards = stalled ? 0 : i % 2;
       }
+      stepRate(id, Date.now(), cs.speed || 0, cs.hf || 0, cs.crate || 0);
       if (st !== "scheduling") jobCost[id] = { minutes: Math.ceil((cs.elapsed || 0) / 60) + 1, usd: (Math.ceil((cs.elapsed || 0) / 60) + 1) * RATE, flavor: runFlavor };
     }
     jobCost[plannerId] = { minutes: Math.ceil(now / 60), usd: Math.ceil(now / 60) * (0.01 / 60), flavor: PLANNER_FLAVOR };
-    updateLive(); scheduleRender();
+    scheduleRender();
   };
   for (let k = 0; k < 5; k++) tick(); // warm up zeroTicks → the stalled state shows
   show("stop");
@@ -1684,13 +2015,14 @@ function startDemo() {
       Object.assign(cs, { stage: "COMPLETED", bytes: RANGE_BYTES, files: ranges[i].files, committed: ranges[i].files,
         speed: 0, hf: 0, crate: 0, zeroTicks: 0, shards: 0, elapsed: cs.elapsed || 340 + 11 * i });
       jobCost[ranges[i].jobId] = { minutes: Math.ceil(cs.elapsed / 60) + 1, usd: (Math.ceil(cs.elapsed / 60) + 1) * RATE, flavor: runFlavor };
+      stepRate(ranges[i].jobId, Date.now(), 0, 0, 0);
     }
     plannerStage = "completed"; billingFinal = true;
     setKicker("Done");
     setPlan(`Done: <b>${N}</b>/${N} ranges completed · 1 retried.`);
     verifyResult = null;
-    finishRun({ completed: N, ranges: N, failed: 0, retried: 1, verified: true });
-    stopBilling(); billingFinal = true; updateLive(); scheduleRender();
+    finishRun({ completed: N, ranges: N, failed: 0, retried: 1, verified: true }, Date.now());
+    stopBilling(); billingFinal = true; scheduleRender();
     return;
   }
   setInterval(tick, 1000);

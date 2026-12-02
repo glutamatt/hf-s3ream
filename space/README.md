@@ -46,7 +46,8 @@ runs in the `hf-s3ream` container, on HF Jobs.
    after the copy, so the 60 hours also limit how long it is valid there.
    If your sign-in would end before the copy can end, the page does not start
    the copy: sign in again, or set a shorter planner timeout. When you reload
-   the page, you must sign in again.
+   the page, you must sign in again. Then the page shows the same copy again
+   (see step 4).
 2. Enter the **S3 source**, the **destination bucket**, and **AWS
    credentials**. For a source that allows anonymous reads, switch on
    **Public bucket** instead: then no credentials are sent, and the Jobs read
@@ -67,6 +68,14 @@ runs in the `hf-s3ream` container, on HF Jobs.
    ends even if you close the tab. Then the planner checks the destination
    against the plan. The final banner shows the result and the first missing
    paths, and one line gives the total of the fleet and its cost.
+5. **The address of a copy.** When the copy starts, the address of the page
+   becomes `?run=<namespace>/<planner Job id>`: the same reference as
+   `hf s3ream attach`. Reload the page, or open the address later: the page
+   reads the logs of the Jobs again, from their first line. It shows the copy
+   from its start (the graph uses the time of each log line), then live while
+   the copy runs. HF Jobs keeps the logs about 30 days. The planner Job also
+   carries the estimate of the plan, in micro-USD, in the label
+   `hf-s3ream-estimate-micro-usd`, so the page can show it again.
 
 ## Security
 
