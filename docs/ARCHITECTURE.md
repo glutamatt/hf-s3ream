@@ -148,7 +148,7 @@ Example: a Jobs flavor sold as 32 GB has a limit of 32,000,000,000 bytes (29.8 G
 | `src/reco.rs` | The plan from the dry-run: flavor, range size, fleet limit, timeout, cost (`DRYRUN_PLAN`). |
 | `src/sync.rs` | The copy itself: listing, reads, uploads, commits; and the planner: ranges, copier Jobs, attempts. |
 | `src/cas_uploader.rs` | The Xet upload pipeline for buckets (xet-core). |
-| `src/bucket_client.rs` | The bucket batch API: commits and their `failed[]` list. |
+| `src/bucket_client.rs` | The bucket API: commits and their `failed[]` list, and the files already in the bucket (`paths-info`, `tree`). |
 | `src/jobs_client.rs` | The HF Jobs API: start, list, watch and cancel Jobs. |
 | `src/fleet.rs` | The planner's live view of its copiers, from their logs, printed as `PLAN_PROGRESS`. |
 | `src/growth.rs` | The fleet size: AIMD on the power `throughput / latency`. |

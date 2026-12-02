@@ -462,7 +462,6 @@ pub struct BucketClient {
     http: reqwest::Client,
     endpoint: String,
     token: String,
-    user_agent: String,
 }
 
 impl BucketClient {
@@ -472,6 +471,9 @@ impl BucketClient {
 
     /// A client that names another tool in its `User-Agent` (a tool that uses
     /// hf-s3ream as a library), so the Hub's logs tell the two apart.
+    ///
+    /// Panics if `user_agent` is not a valid header value (a newline, for
+    /// example).
     pub fn with_user_agent(endpoint: String, token: String, user_agent: &str) -> Self {
         // reqwest has NO default timeout: a black-holed connection would hang a
         // token fetch or a batch commit forever, with zero logs — the copier
@@ -491,13 +493,7 @@ impl BucketClient {
             http,
             endpoint,
             token,
-            user_agent: user_agent.to_string(),
         }
-    }
-
-    /// The `User-Agent` this client sends.
-    pub fn user_agent(&self) -> &str {
-        &self.user_agent
     }
 
     /// Send a request built by `build`, retrying transport failures
