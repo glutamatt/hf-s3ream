@@ -51,7 +51,7 @@ Open **[huggingface.co/spaces/glutamatt/hf-s3ream](https://huggingface.co/spaces
 
 1. **Sign in** with Hugging Face. Enter the S3 source, the destination bucket, and AWS credentials for the source.
 2. **Analyze.** The same dry-run Job proposes the same plan, with its time and its cost. A missing destination bucket is created as a **private** bucket. Nothing is copied yet.
-3. **Run copy.** One planner Job runs the copy. The page draws the whole fleet on a live graph, with the cost of each Job. You can close the tab: the copy continues. **Stop copy** stops it.
+3. **Run copy.** One planner Job runs the copy. The page draws the whole fleet on a live graph, with the cost of each Job. You can close the tab: the copy continues. The address of the page names the copy: open it again to follow the copy. **Stop copy** stops it.
 4. **The end.** You get the result of the destination check, and one line for the whole fleet: Jobs, billed minutes, cost, and cost per TiB.
 
 To try it without AWS keys, switch on **Public bucket**, and enter a public bucket, for example a bucket of the [AWS Open Data registry](https://registry.opendata.aws/). Then click only **Analyze**.
