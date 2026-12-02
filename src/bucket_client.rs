@@ -406,6 +406,32 @@ pub struct PathInfo {
 /// what huggingface_hub sends, and one S3 list page never exceeds it.
 const PATHS_INFO_BATCH: usize = 1000;
 
+/// Bytes of paths per `paths-info` request. The Hub refuses a body of
+/// ~250 KB with HTTP 413 (refused at 257,688 bytes, accepted at 250,760:
+/// 1,000 paths of ~258 bytes, seen 2026-12-02). A request stays under half
+/// of that.
+const PATHS_INFO_MAX_BYTES: usize = 128 << 10;
+
+/// `paths`, cut into consecutive groups of at most `max_count` paths and
+/// `max_bytes` bytes as JSON strings (quotes, escapes and the comma
+/// counted). A path longer than `max_bytes` is a group alone.
+fn path_groups(paths: &[String], max_count: usize, max_bytes: usize) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, p) in paths.iter().enumerate() {
+        let len = serde_json::to_string(p).map_or(p.len() + 2, |s| s.len()) + 1;
+        if i > start && (i - start == max_count || bytes + len > max_bytes) {
+            out.push(&paths[start..i]);
+            (start, bytes) = (i, 0);
+        }
+        bytes += len;
+    }
+    if start < paths.len() {
+        out.push(&paths[start..]);
+    }
+    out
+}
+
 /// Entries per `/tree` page: the documented maximum.
 const TREE_PAGE_LIMIT: u32 = 5000;
 
@@ -566,7 +592,9 @@ impl BucketClient {
 
     /// POST /api/buckets/{id}/paths-info — the entries of `paths` that exist
     /// at the destination, as the server sends them (size, hash, mode, mtime).
-    /// Paths the bucket doesn't have are absent from the response.
+    /// Paths the bucket doesn't have are absent from the response. One
+    /// request per group of paths: `PATHS_INFO_BATCH` and
+    /// `PATHS_INFO_MAX_BYTES`.
     pub async fn paths_info_entries(
         &self,
         bucket: &BucketRef,
@@ -574,7 +602,7 @@ impl BucketClient {
     ) -> Result<Vec<PathInfo>> {
         let url = format!("{}/api/buckets/{}/paths-info", self.endpoint, bucket.id());
         let mut out = Vec::with_capacity(paths.len());
-        for chunk in paths.chunks(PATHS_INFO_BATCH) {
+        for chunk in path_groups(paths, PATHS_INFO_BATCH, PATHS_INFO_MAX_BYTES) {
             let body = serde_json::json!({ "paths": chunk });
             let resp = self
                 .send_retry(
@@ -1186,6 +1214,45 @@ mod tests {
         assert_eq!(sizes.len(), 2);
         assert_eq!(sizes.get("a/x.bin"), Some(&42));
         assert_eq!(sizes.get("a/empty"), Some(&0));
+    }
+
+    #[test]
+    fn paths_info_requests_stay_under_the_body_limit() {
+        // The request the Hub refused on 12-02: 1,000 paths of ~258 bytes.
+        let paths: Vec<String> = (0..1000)
+            .map(|i| format!("{}/{i:04}", "d".repeat(252)))
+            .collect();
+        let groups = path_groups(&paths, PATHS_INFO_BATCH, PATHS_INFO_MAX_BYTES);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.concat(), paths, "every path, once, in order");
+        for g in &groups {
+            let body = serde_json::to_string(&serde_json::json!({ "paths": g })).unwrap();
+            assert!(body.len() <= PATHS_INFO_MAX_BYTES + 16, "{}", body.len());
+        }
+    }
+
+    #[test]
+    fn paths_info_groups_keep_the_count_limit_for_short_paths() {
+        let paths: Vec<String> = (0..2500).map(|i| format!("f{i}")).collect();
+        let groups = path_groups(&paths, PATHS_INFO_BATCH, PATHS_INFO_MAX_BYTES);
+        let sizes: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+        assert_eq!(sizes, vec![1000, 1000, 500]);
+        assert_eq!(groups.concat(), paths);
+    }
+
+    #[test]
+    fn paths_info_groups_count_json_escapes_and_a_long_path_goes_alone() {
+        let paths = vec!["a\"b".to_string(), "x".repeat(50), "c\td".to_string()];
+        let g = path_groups(&paths, PATHS_INFO_BATCH, 20);
+        assert_eq!(g, vec![&paths[0..1], &paths[1..2], &paths[2..3]]);
+        // `"ab",` is 5 bytes: two of them fit in 10, not in 9.
+        let two = vec!["ab".to_string(), "cd".to_string()];
+        assert_eq!(path_groups(&two, PATHS_INFO_BATCH, 10), vec![&two[..]]);
+        assert_eq!(
+            path_groups(&two, PATHS_INFO_BATCH, 9),
+            vec![&two[0..1], &two[1..2]]
+        );
+        assert!(path_groups(&[], PATHS_INFO_BATCH, 10).is_empty());
     }
 
     /// The `Link` header as the Hub sends it (recorded 2026-09-22).
