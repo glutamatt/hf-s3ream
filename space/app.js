@@ -314,12 +314,14 @@ async function cancelJob(ns, id) {
 // just after submit" + dropped streams); a reconnect replays the log from the
 // start. `ended`: the Job's terminal stage, when already known — then a
 // stream read to its end is the whole log, with no stage check after it.
+// `signal` (an AbortSignal) stops the follow, and closes its stream.
 async function followJob(ns, id, onLine, { signal, ended } = {}) {
+  const fetchJob = signal ? (url, init) => fetch(url, { ...init, signal }) : undefined;
   for (let attempt = 0; attempt < 100000; attempt++) {
     if (signal && signal.aborted) return "ABORTED";
     let dropped = false;
     try {
-      for await (const ev of streamJobLogs({ accessToken: token, namespace: ns, jobId: id })) {
+      for await (const ev of streamJobLogs({ accessToken: token, namespace: ns, jobId: id, fetch: fetchJob })) {
         if (signal && signal.aborted) return "ABORTED";
         // The /logs SSE emits a synthetic "===== Job started" banner + an empty
         // line IMMEDIATELY — even while the job is still SCHEDULING. The python
@@ -339,6 +341,21 @@ async function followJob(ns, id, onLine, { signal, ended } = {}) {
     await new Promise((r) => setTimeout(r, 2000));
   }
   return await jobStage(ns, id);
+}
+
+// A marker line's JSON object (`PROGRESS {...}`), each value of the type the
+// page expects. A copy opened from its address may be anyone's Job, and the
+// values of its log go into the page: numbers stay finite numbers, booleans
+// and null stay; the strings named in `strings` stay strings; anything else
+// is dropped.
+function marker(line, strings = []) {
+  const o = JSON.parse(line.slice(line.indexOf(" ") + 1));
+  const out = {};
+  for (const [k, v] of Object.entries(o && typeof o === "object" ? o : {})) {
+    if ((typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean" || v === null) out[k] = v;
+    else if (typeof v === "string" && strings.includes(k)) out[k] = v;
+  }
+  return out;
 }
 
 // ---------- formatting ----------
@@ -478,7 +495,7 @@ $("analyze").onclick = async () => {
       timeoutSeconds: DRY_RUN_TIMEOUT_S, secrets: collectSecrets(), dryRun: true,
     });
     lines.job = checkLine("run", `dry-run job <code>${id}</code> starting…`); render();
-    const signal = { aborted: false };
+    const follow_ = new AbortController();
     let running = false;
     const follow = followJob(userNs, id, (line) => {
       // The listing budget starts with the container: count down from its first line.
@@ -507,12 +524,12 @@ $("analyze").onclick = async () => {
           lines.job = checkLine("run", `listing… <b>${(l.listed || 0).toLocaleString()}</b> objects scanned${sz}`); render();
         }
       }
-    }, { signal });
+    }, { signal: follow_.signal });
     // The Job stops its own listing after DRY_RUN_LIST_S; this is the net for
     // a Job that never gets that far (stuck scheduling, S3 hanging).
     const deadline = new Promise((res) => setTimeout(res, DRY_RUN_TIMEOUT_S * 1000, "deadline"));
     const winner = await Promise.race([follow.then(() => "done"), deadline]);
-    if (winner === "deadline" && !plan) { signal.aborted = true; await cancelJob(userNs, id); }
+    if (winner === "deadline" && !plan) { follow_.abort(); await cancelJob(userNs, id); }
     stopDryCountdown();
   } catch (e) {
     stopDryCountdown();
@@ -614,8 +631,9 @@ let lastCommitted = 0, lastCommitMs = 0; // when the committed count last grew (
 let runNs = null;       // the namespace of the run's Jobs
 let plannerId = null, plannerStage = null;
 let planResult = null, planResultEpoch = 0; // the PLAN_RESULT line and its time
-// Aborts the follows of the run shown when the page shows another one.
-let runSignal = { aborted: false };
+// Aborts the follows of the run shown, and closes their streams, when the
+// page shows another one.
+let runAbort = new AbortController();
 // Ranges already counted. followJob reconnects when the log stream drops, and
 // the stream then replays from the start: without this, every RANGE line of a
 // long plan would count twice.
@@ -690,9 +708,26 @@ for (const b of document.querySelectorAll(".seg [data-metric]")) {
   b.addEventListener("click", () => { metricChoice = b.dataset.metric; scheduleRender(); });
 }
 
+// The Hub's clock, seen from the page. A log line carries the Hub's time of
+// the line, and the page gets it after that time: a line from the future
+// means the page's clock is behind, by that much at least.
+let clockLagMs = 0;
+function noteLogTime(at) {
+  if (at > lastLogEpoch) lastLogEpoch = at;
+  if (at - Date.now() > clockLagMs) clockLagMs = at - Date.now();
+}
+const hubNow = () => Date.now() + clockLagMs;
+// The run's "now": its end, once known; for a planner that has ended (a copy
+// opened after its end, while its logs replay), its last line; else the
+// Hub's now.
+function runNowEpoch() {
+  if (runEndEpoch) return runEndEpoch;
+  if (TERMINAL.includes(String(plannerStage).toUpperCase())) return Math.max(lastLogEpoch, runStartEpoch);
+  return hubNow();
+}
 function runElapsedS() {
   if (!runStartEpoch) return 0;
-  return Math.max(0, ((runEndEpoch || Date.now()) - runStartEpoch) / 1000);
+  return Math.max(0, (runNowEpoch() - runStartEpoch) / 1000);
 }
 
 // ---------- billing ----------
@@ -752,7 +787,7 @@ const BILLED_AFTER_END_MS = 70_000;
 function finishBilling() {
   stopBilling();
   if (demo || billingState === "unavailable" || billingState === "off") return;
-  const finalIn = (runEndEpoch || Date.now()) + BILLED_AFTER_END_MS - Date.now();
+  const finalIn = (runEndEpoch || hubNow()) + BILLED_AFTER_END_MS - hubNow();
   if (finalIn <= 0) { billingFinal = true; readBilling(); return; }
   billingEarly = [
     setTimeout(readBilling, Math.min(5_000, finalIn)),
@@ -1172,9 +1207,9 @@ function updateLive() {
   // report). Live rates are 0 from here on, which would read as a stall, so
   // the readout switches to averages and the chart stops at the real end.
   const copyDone = runDone || (planDone && rangesCut > 0 && counts.done === rangesCut);
-  // The chart runs to now, to the last change of rate once the copy is done,
-  // or to the end of a planner that ended without its result.
-  buildSeries(copyDone ? Math.max(rateEndEpoch, runStartEpoch) : runEndEpoch || Date.now());
+  // The chart runs to the run's now, or to the last change of rate once the
+  // copy is done.
+  buildSeries(copyDone ? Math.max(rateEndEpoch, runStartEpoch) : runNowEpoch());
   $("fleet").innerHTML = rangesCut
     ? `<b>${counts.done}</b> done · <b>${counts.running}</b> running` +
       (counts.pending ? ` · <b>${counts.pending}</b> ${runDone ? "not started" : "waiting"}` : "") +
@@ -1330,12 +1365,12 @@ function copiedLine(note = "", stopped = false) {
     ? `<b>${committed.toLocaleString()}</b> files committed · <b>${fmtSize(bytes)}</b> read in <b>${fmtDur(runElapsedS())}</b>`
     : `<b>${files.toLocaleString()}</b> files · <b>${fmtSize(bytes)}</b> in <b>${fmtDur(runElapsedS())}</b>`;
   return `<p>${head}${already}${note}` +
-    `${url ? ` · <a href="${url}" target="_blank" rel="noopener">Open the bucket</a>` : ""}</p>`;
+    `${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">Open the bucket</a>` : ""}</p>`;
 }
 
 // `endEpoch`: the time of the PLAN_RESULT line.
 function finishRun(r, endEpoch) {
-  runDone = true; runEndEpoch = endEpoch || Date.now();
+  runDone = true; runEndEpoch = endEpoch || hubNow();
   hide("stop");
   const ok = !r.failed && !r.canceled && r.verified !== false;
   $("live").classList.add("done");
@@ -1374,10 +1409,15 @@ const STOP_ROUNDS = 40; // ~2 min, far more than a canceled Job needs to end
 const COPIER_LOGS_MS = 30_000;
 const copierFollows = {}; // copier job id -> its followCopier promise
 const copierReplays = new Set(); // copiers already ended when the page opened the copy
+const REPLAYS_MS = 5 * 60_000;
 async function copierLogsRead() {
   const ids = Object.keys(copierFollows);
-  // A replay ends by itself, with the copier's whole log.
-  await Promise.allSettled(ids.filter((id) => copierReplays.has(id)).map((id) => copierFollows[id]));
+  // A replay ends by itself, with the copier's whole log; a stream that hangs
+  // does not hold the final view past REPLAYS_MS.
+  await Promise.race([
+    Promise.allSettled(ids.filter((id) => copierReplays.has(id)).map((id) => copierFollows[id])),
+    new Promise((res) => setTimeout(res, REPLAYS_MS)),
+  ]);
   await Promise.race([
     Promise.allSettled(ids.map((id) => copierFollows[id])),
     new Promise((res) => setTimeout(res, COPIER_LOGS_MS)),
@@ -1404,6 +1444,8 @@ async function listRunJobs(active) {
 // Stop the whole copy, then show how it ended. Also run when the planner
 // ends CANCELED on its own — canceled from the Jobs page, say.
 function stopCopy() {
+  // After PLAN_RESULT the copy has ended: the final view comes from it.
+  if (planResult) return Promise.resolve();
   stopping ||= (async () => {
     $("stop-confirm").classList.add("hidden");
     $("stop-ask").disabled = true;
@@ -1443,7 +1485,7 @@ function stopCopy() {
 // The terminal view of a stopped copy. `left`: Jobs of the run that did not
 // end (0 when all did, null when unknown).
 function finishStopped(left) {
-  runDone = true; runEndEpoch = lastLogEpoch || Date.now();
+  runDone = true; runEndEpoch = lastLogEpoch || hubNow();
   hide("stop");
   for (const [id, s] of Object.entries(copierState)) {
     s.speed = 0; s.hf = 0; s.crate = 0; s.zeroTicks = 0;
@@ -1501,11 +1543,11 @@ function replayLimited(read) {
 // Follow one copier's own log for LISTING/PROGRESS/DONE → aggregate graph +
 // range map. `ended`: its terminal stage, when the page knows it already.
 function followCopier(jobId, ended) {
-  const signal = runSignal;
+  const signal = runAbort.signal;
   const read = () => followJob(runNs, jobId, (line, at) => {
     const cs = copierState[jobId];
     if (!cs) return;
-    if (at > lastLogEpoch) lastLogEpoch = at;
+    noteLogTime(at);
     if (!(cs.lastAt >= at)) cs.lastAt = at; // the time of its newest line
     if (cs.stage === "scheduling") { cs.stage = "running"; scheduleRender(); }
     if (line.startsWith("PROGRESS ")) {
@@ -1514,7 +1556,7 @@ function followCopier(jobId, ended) {
       // ticks twice).
       if (at <= (cs.progAt || 0)) return;
       try {
-        const p = JSON.parse(line.slice(9));
+        const p = marker(line, ["phase"]);
         // Committing files counts as progress: tiny-file runs read well below
         // 1 MiB/s, so byte rates alone would flag a live copier as stalled.
         // A finalize within its budget also counts — it moves no tracked
@@ -1544,13 +1586,13 @@ function followCopier(jobId, ended) {
       } catch {}
     } else if (line.startsWith("LISTING ")) {
       try {
-        const l = JSON.parse(line.slice(8));
+        const l = marker(line);
         copierState[jobId] = { ...cs, skipped: l.skipped_existing || 0, skippedBytes: l.skipped_existing_bytes || 0 };
         scheduleRender();
       } catch {}
     } else if (line.startsWith("DONE ")) {
       try {
-        const d = JSON.parse(line.slice(5));
+        const d = marker(line);
         copierState[jobId] = {
           // The last PROGRESS line is up to 5 s old: files finished after it
           // count only from here (#23).
@@ -1575,7 +1617,7 @@ function followCopier(jobId, ended) {
       cs.shards = 0; cs.fack = 0;
       cs.finS = null; cs.tailR = null;
       // A copier that ended without DONE (failed, canceled) stops at its last line.
-      stepRate(jobId, cs.lastAt || Date.now(), 0, 0, 0);
+      stepRate(jobId, cs.lastAt || hubNow(), 0, 0, 0);
     }
     scheduleRender();
   });
@@ -1586,7 +1628,7 @@ function followCopier(jobId, ended) {
 // Clear the previous run's state and terminal look. The follows of the
 // previous run stop: their late lines must not land in this one.
 function resetLive() {
-  runSignal.aborted = true; runSignal = { aborted: false };
+  runAbort.abort(); runAbort = new AbortController();
   replayQueue.length = 0;
   series.length = 0;
   rateSteps.length = 0;
@@ -1640,21 +1682,23 @@ function startRunView({ ns, flavor, dst, estimate, startEpoch }) {
 // Read the planner's log until its Job ends, then show how the copy ended.
 // `ended`: copier Job id -> its terminal stage, for the copiers already ended.
 async function followRun(ended = {}) {
-  const signal = runSignal;
+  const signal = runAbort.signal;
   if (!TERMINAL.includes(String(plannerStage).toUpperCase())) show("stop");
-  startBilling();
+  // The billing lists the Jobs of the user's own account: an organization's
+  // copy has no cost there.
+  if (runNs === userNs) startBilling(); else billingState = "unavailable";
   let lines = 0;
   const stage = await followJob(runNs, plannerId, (line, at) => {
     lines++;
-    if (at > lastLogEpoch) lastLogEpoch = at;
+    noteLogTime(at);
     // After PLAN_RESULT, a replayed log could only rewind the view.
     if (planResult) return;
     if (line.startsWith("PLANNING ")) {
-      try { const p = JSON.parse(line.slice(9)); pausedNote = ""; setPlan(`Planner listing… <b>${(p.listed || 0).toLocaleString()}</b> objects · <b>${p.ranges || 0}</b> ranges · ${fmtSize(p.bytes || 0)}`); } catch {}
+      try { const p = marker(line); pausedNote = ""; setPlan(`Planner listing… <b>${(p.listed || 0).toLocaleString()}</b> objects · <b>${p.ranges || 0}</b> ranges · ${fmtSize(p.bytes || 0)}`); } catch {}
     } else if (line.startsWith("RANGE ")) {
       try {
-        const r = JSON.parse(line.slice(6));
-        if (rangesSeen.has(r.idx)) return;
+        const r = marker(line);
+        if (!Number.isInteger(r.idx) || rangesSeen.has(r.idx)) return;
         rangesSeen.add(r.idx);
         rangesCut++; planTotalFiles += r.files || 0; planTotalBytes += r.bytes || 0;
         ranges[r.idx] = { ...ranges[r.idx], idx: r.idx, files: r.files || 0, bytes: r.bytes || 0 };
@@ -1662,8 +1706,8 @@ async function followRun(ended = {}) {
       } catch {}
     } else if (line.startsWith("COPIER ")) {
       try {
-        const c = JSON.parse(line.slice(7));
-        if (c.job_id && !copierState[c.job_id]) {
+        const c = marker(line, ["job_id"]);
+        if (JOB_ID_RE.test(c.job_id || "") && Number.isInteger(c.idx) && !copierState[c.job_id]) {
           // A respawn re-points the range at its new copier attempt.
           ranges[c.idx] = { ...ranges[c.idx], idx: c.idx, jobId: c.job_id, attempts: c.attempt || 1 };
           copierState[c.job_id] = { idx: c.idx, stage: ended[c.job_id] || "scheduling" };
@@ -1673,27 +1717,37 @@ async function followRun(ended = {}) {
     } else if (line.includes("back-pressure")) {
       pausedNote = "⏸ max in-flight reached — pausing listing"; renderPlan();
     } else if (line.startsWith("PLAN_DONE ")) {
-      try { const d = JSON.parse(line.slice(10)); planDone = true; planTotalFiles = d.files || planTotalFiles; planTotalBytes = d.bytes || planTotalBytes; pausedNote = ""; setPlan(`Plan complete: <b>${d.ranges}</b> ranges · <b>${(d.files || 0).toLocaleString()}</b> files · ${fmtSize(d.bytes || 0)} — copying…`); scheduleRender(); } catch {}
+      try { const d = marker(line); planDone = true; planTotalFiles = d.files || planTotalFiles; planTotalBytes = d.bytes || planTotalBytes; pausedNote = ""; setPlan(`Plan complete: <b>${d.ranges}</b> ranges · <b>${(d.files || 0).toLocaleString()}</b> files · ${fmtSize(d.bytes || 0)} — copying…`); scheduleRender(); } catch {}
     } else if (line.startsWith("VERIFYING ")) {
-      try { const v = JSON.parse(line.slice(10)); pausedNote = ""; setKicker("Verifying…"); setPlan(`Copy done — verifying the destination… <b>${fmtCount(v.dest_files)}</b> / ${fmtCount(v.planned_files)} files listed`); } catch {}
+      try { const v = marker(line); pausedNote = ""; setKicker("Verifying…"); setPlan(`Copy done — verifying the destination… <b>${fmtCount(v.dest_files)}</b> / ${fmtCount(v.planned_files)} files listed`); } catch {}
     } else if (line.startsWith("VERIFY ")) {
-      try { verifyResult = JSON.parse(line.slice(7)); } catch {}
+      try {
+        // Its lists, item by item: the failed ranges, the first paths.
+        const raw = JSON.parse(line.slice(7));
+        verifyResult = {
+          ...marker(line, ["error"]),
+          failed_ranges: Array.isArray(raw.failed_ranges) ? raw.failed_ranges.filter(Number.isInteger) : [],
+          sample: Array.isArray(raw.sample) ? raw.sample.filter((x) => typeof x === "string") : [],
+        };
+      } catch {}
     } else if (line.startsWith("PLAN_STOPPED ")) {
       try {
-        const s = JSON.parse(line.slice(13));
+        const s = marker(line);
         pausedNote = "";
         setKicker("Stopping…");
         setPlan(`Stopping: the planner canceled <b>${s.canceled}</b> running copier${s.canceled === 1 ? "" : "s"}…`);
       } catch {}
     } else if (line.startsWith("PLAN_RESULT ")) {
       try {
-        const r = JSON.parse(line.slice(12));
+        const r = marker(line);
         const bad = r.failed ? ` · <b class="errtxt">${r.failed} failed</b>` : "";
         const canceled = r.canceled ? ` · <b class="errtxt">${r.canceled} canceled</b>` : "";
         const ret = r.retried ? ` · ${r.retried} retried` : "";
         setPlan(`Done: <b>${r.completed}</b>/${r.ranges} ranges completed${bad}${canceled}${ret}.`);
         setKicker(r.failed || r.canceled ? "Done — with failures" : r.verified === false ? "Done — destination check failed" : "Done");
-        planResult = r; planResultEpoch = at;
+        planResult = r; planResultEpoch = at; runEndEpoch = at;
+        // The copy has ended: nothing left to stop.
+        hide("stop");
       } catch {}
     }
   }, { signal });
@@ -1704,6 +1758,11 @@ async function followRun(ended = {}) {
     // The copiers' last lines, before the tallies of the final view.
     await copierLogsRead();
     if (!signal.aborted) finishRun(planResult, planResultEpoch);
+  } else if (stopping || (stage === "CANCELED" && lines)) {
+    // A canceled planner — the Stop button, even before the planner's first
+    // line, or a cancel on the Jobs page — stops the whole copy: make sure no
+    // Job of it is left, and say so.
+    await stopCopy();
   } else if (!lines) {
     // Nothing to show: the planner ended before its first line, or its log
     // is gone.
@@ -1712,14 +1771,10 @@ async function followRun(ended = {}) {
     const old = Date.now() - runStartEpoch > 86_400_000 ? " HF Jobs keeps the logs about 30 days." : "";
     $("form-msg").innerHTML = `The ${plannerLink} of this copy ended <b>${esc(String(stage).toLowerCase())}</b>, and its log is empty.${old}`;
     $("form-msg").className = "msg err";
-  } else if (stage === "CANCELED") {
-    // A canceled planner — the Stop button, or a cancel on the Jobs page —
-    // stops the whole copy: make sure no Job of it is left, and say so.
-    await stopCopy();
   } else {
     // A planner that ends without PLAN_RESULT (timeout, crash): the copy
     // ended there, and the cost polling stops after its last minute is billed.
-    runEndEpoch = lastLogEpoch || Date.now();
+    runEndEpoch = lastLogEpoch || hubNow();
     hide("stop"); finishBilling();
     pausedNote = "";
     setKicker("Ended — no result");
@@ -1744,7 +1799,7 @@ $("run").onclick = async () => {
   const lp = lastPlan && lastPlan.src === src ? lastPlan.plan : null;
   const estimate = lp && !lp.partial && lp.usd != null && settingsArePlan(lp, flavor, rangeGib, inflight)
     ? { usd: fmtEstimate(lp.usd), usdNum: lp.usd } : null;
-  startRunView({ ns: userNs, flavor, dst, estimate, startEpoch: Date.now() });
+  startRunView({ ns: userNs, flavor, dst, estimate, startEpoch: hubNow() });
 
   runLabel = `s3ream-${Date.now().toString(36)}`;
   const extra = [
@@ -1782,7 +1837,8 @@ $("run").onclick = async () => {
 // Show the copy that `ref` names (namespace/planner Job id): the copy of an
 // address, after the sign-in.
 async function attachRun(ref) {
-  const fail = (html) => { $("form-msg").innerHTML = html; $("form-msg").className = "msg err"; };
+  $("run").disabled = true; $("analyze").disabled = true;
+  const fail = (html) => { $("form-msg").innerHTML = html; $("form-msg").className = "msg err"; $("analyze").disabled = false; };
   const r = parseRunRef(ref);
   if (!r) return fail(`The address names no copy: <code>run=${esc(ref)}</code> must be <code>namespace/planner-job-id</code>.`);
   let job;
