@@ -51,10 +51,19 @@ function parseRunRef(ref) {
   const [ns, id, more] = String(ref).split("/");
   return more === undefined && NAMESPACE_RE.test(ns || "") && JOB_ID_RE.test(id || "") ? { ns, id } : null;
 }
+// The address of the Space (path and query), without the parameters in
+// `drop`, with `add` ("key=value") at the end. The parameters HF puts in the
+// address of a private Space stay.
+function spaceAddress(drop, add = "") {
+  const q = new URLSearchParams(location.search);
+  for (const k of drop) q.delete(k);
+  const all = [q.toString(), add].filter(Boolean).join("&");
+  return location.pathname + (all ? `?${all}` : "");
+}
 // The copy the page shows, in the address of the Space; `announce`: also in
 // the address of the HF page around it.
 function setRunAddress(ref, announce) {
-  history.replaceState(null, "", `?run=${ref}`);
+  history.replaceState(null, "", spaceAddress(["run", "code", "state"], `run=${ref}`));
   if (announce && window.parent !== window) window.parent.postMessage({ queryString: `run=${ref}` }, HF);
 }
 
@@ -81,7 +90,7 @@ async function init() {
     $("dst").value = userNs ? `${userNs}/s3ream` : "";
     readAccount();
     // The address still holds the OAuth code: attachRun puts back the copy.
-    history.replaceState(null, "", location.pathname);
+    history.replaceState(null, "", spaceAddress(["code", "state", "run"]));
     if (res.state) attachRun(res.state);
   } else {
     signinRunRef = query.get("run");
@@ -92,11 +101,11 @@ async function init() {
     show("signin");
   }
 }
-// The page comes back to the same address, without its query: the copy to
-// show travels in the OAuth state.
+// The page comes back to its own address, without `run`: the copy to show
+// travels in the OAuth state.
 $("login").onclick = async () => {
   window.location.href = await oauthLoginUrl({
-    redirectUrl: location.origin + location.pathname,
+    redirectUrl: location.origin + spaceAddress(["run"]),
     state: signinRunRef || undefined,
   });
 };
