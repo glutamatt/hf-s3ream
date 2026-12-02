@@ -467,15 +467,20 @@ pub struct BucketClient {
 
 impl BucketClient {
     pub fn new(endpoint: String, token: String) -> Self {
-        Self::with_user_agent(endpoint, token, USER_AGENT)
+        Self::with_valid_user_agent(endpoint, token, USER_AGENT)
     }
 
     /// A client that names another tool in its `User-Agent` (a tool that uses
-    /// hf-s3ream as a library), so the Hub's logs tell the two apart.
-    ///
-    /// Panics if `user_agent` is not a valid header value (a newline, for
-    /// example).
-    pub fn with_user_agent(endpoint: String, token: String, user_agent: &str) -> Self {
+    /// hf-s3ream as a library), so the Hub's logs tell the two apart. Fails
+    /// if `user_agent` is not a valid header value (a newline, for example).
+    pub fn with_user_agent(endpoint: String, token: String, user_agent: &str) -> Result<Self> {
+        reqwest::header::HeaderValue::from_str(user_agent)
+            .with_context(|| format!("User-Agent {user_agent:?}"))?;
+        Ok(Self::with_valid_user_agent(endpoint, token, user_agent))
+    }
+
+    /// `user_agent` is a valid header value: the callers check it.
+    fn with_valid_user_agent(endpoint: String, token: String, user_agent: &str) -> Self {
         // reqwest has NO default timeout: a black-holed connection would hang a
         // token fetch or a batch commit forever, with zero logs — the copier
         // just sits at 0 MiB/s. Cap every request (180s covers a multi-MB
@@ -784,6 +789,18 @@ mod tests {
             content_type: None,
             mode: None,
         }
+    }
+
+    #[test]
+    fn a_user_agent_that_is_not_a_header_value_is_an_error() {
+        let ep = || "http://127.0.0.1:9".to_string();
+        let c = BucketClient::with_user_agent(ep(), String::new(), "other-tool/1.0").unwrap();
+        assert_eq!(c.user_agent(), "other-tool/1.0");
+        assert!(BucketClient::with_user_agent(ep(), String::new(), "bad\nagent").is_err());
+        assert_eq!(
+            BucketClient::new(ep(), String::new()).user_agent(),
+            USER_AGENT
+        );
     }
 
     #[test]

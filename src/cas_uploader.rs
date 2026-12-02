@@ -77,16 +77,16 @@ impl CasUploaderFactory {
         Self::build(bucket_client, bucket, limiter, None).await
     }
 
-    /// As [`CasUploaderFactory::new`], and every request to CAS carries
-    /// `User-Agent: <user_agent>`, so CAS's logs can tell the tool's traffic
-    /// apart. Without it, xet's client sends no `User-Agent` at all.
+    /// As [`CasUploaderFactory::new`], and every request to CAS carries the
+    /// `User-Agent` of `bucket_client` (see [`BucketClient::with_user_agent`]),
+    /// so CAS's logs can tell the tool's traffic apart. Without it, xet's
+    /// client sends no `User-Agent` at all.
     pub async fn with_user_agent(
         bucket_client: Arc<BucketClient>,
         bucket: BucketRef,
         limiter: Arc<Limiter>,
-        user_agent: &str,
     ) -> Result<Self> {
-        let headers = user_agent_headers(user_agent)?;
+        let headers = user_agent_headers(bucket_client.user_agent())?;
         Self::build(bucket_client, bucket, limiter, Some(Arc::new(headers))).await
     }
 
@@ -268,11 +268,11 @@ mod tests {
 
     #[test]
     fn the_user_agent_is_the_only_header() {
-        let h = user_agent_headers("fsx2bucket/0.2.0 hf-s3ream/0.3.15").unwrap();
+        let h = user_agent_headers("other-tool/1.0 hf-s3ream/0.3.16").unwrap();
         assert_eq!(h.len(), 1);
         assert_eq!(
             h.get(reqwest::header::USER_AGENT).unwrap(),
-            "fsx2bucket/0.2.0 hf-s3ream/0.3.15"
+            "other-tool/1.0 hf-s3ream/0.3.16"
         );
         assert!(user_agent_headers("bad\nagent").is_err());
     }

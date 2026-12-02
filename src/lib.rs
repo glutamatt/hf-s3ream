@@ -4,15 +4,15 @@
 //! The binary (`src/main.rs`) is one user of this library. The pieces meant
 //! for other tools are the copier's:
 //! - [`cas_uploader`]: the Xet upload pipeline for buckets;
-//! - [`bucket_client`]: the bucket batch API, with its `failed[]` list;
+//! - [`bucket_client`]: the bucket batch API, with its `failed[]` list, and
+//!   the files already in the bucket;
 //! - [`brake`]: the adaptive rate toward CAS, and the latency of each upload call;
-//! - [`memory`]: the part pool, sized from the cgroup memory limit;
-//! - [`verify`]: the destination check after a copy;
 //! - [`dest`]: the destination of a copy.
 //!
-//! The other modules (the S3 copy, the planner on HF Jobs, the fleet size)
-//! are the binary's own. They are public because the binary is a separate
-//! crate, not because their API is meant to stay stable.
+//! The other modules (the S3 copy and its check, the part pool, the planner
+//! on HF Jobs, the fleet size) are the binary's own. They are public because
+//! the binary is a separate crate, not because their API is meant to stay
+//! stable.
 
 pub mod brake;
 pub mod bucket_client;
