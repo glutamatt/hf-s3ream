@@ -1120,7 +1120,8 @@ function renderJobs() {
 function renderFleetRecap(billed) {
   const jobs = Object.keys(copierState).length;
   const rerun = Object.values(ranges).filter((r) => (r.attempts || 1) > 1).length;
-  const bytes = Object.values(copierState).reduce((a, s) => a + (s.bytes || 0), 0);
+  // Per TiB copied: the bytes of each range once, the cost of every attempt.
+  const bytes = lastAttempts().reduce((a, s) => a + (s.bytes || 0), 0);
   const parts = [`<b>${jobs.toLocaleString()}</b> copier Job${jobs > 1 ? "s" : ""}` +
     (rerun ? ` (${rerun.toLocaleString()} range${rerun > 1 ? "s" : ""} run again)` : "")];
   if (billed) {
@@ -1172,14 +1173,26 @@ function renderCost() {
   }
 }
 
+// The copier of each range now: its last attempt. What the copy has done
+// (progress, the banner, the ETA, the cost per TiB copied) counts each range
+// once, from it: a range run again reads its keys again, and its earlier
+// attempts would count them twice. What the fleet does (the rates, the
+// chart, the averages) counts every attempt: their bytes were read.
+function lastAttempts() {
+  return Object.values(ranges).map((r) => r.jobId && copierState[r.jobId]).filter(Boolean);
+}
+
 function updateLive() {
   const cs = Object.values(copierState);
-  const filesDone = cs.reduce((a, s) => a + (s.files || 0), 0);
-  const bytes = cs.reduce((a, s) => a + (s.bytes || 0), 0);
+  const last = lastAttempts();
+  const filesDone = last.reduce((a, s) => a + (s.files || 0), 0);
+  const bytes = last.reduce((a, s) => a + (s.bytes || 0), 0);
+  // Bytes read by every attempt: the traffic of the fleet.
+  const bytesRead = cs.reduce((a, s) => a + (s.bytes || 0), 0);
   // --skip-existing: files already at the destination count as done, but not
   // in the rates (nothing was read).
-  const skippedFiles = cs.reduce((a, s) => a + (s.skipped || 0), 0);
-  const skippedBytes = cs.reduce((a, s) => a + (s.skippedBytes || 0), 0);
+  const skippedFiles = last.reduce((a, s) => a + (s.skipped || 0), 0);
+  const skippedBytes = last.reduce((a, s) => a + (s.skippedBytes || 0), 0);
   const landedFiles = filesDone + skippedFiles, landedBytes = bytes + skippedBytes;
   // Aggregate instant rate = sum of per-copier 5s rates (they run concurrently,
   // so their instantaneous rates ARE additive).
@@ -1188,7 +1201,8 @@ function updateLive() {
   // Commit stage (files landed in the bucket). committedFiles trails filesDone;
   // the gap is the backlog. Aggregate rate = sum of per-copier rates (additive,
   // same as throughput — copiers commit concurrently).
-  const committedFiles = cs.reduce((a, s) => a + (s.committed || 0), 0);
+  const committedFiles = last.reduce((a, s) => a + (s.committed || 0), 0);
+  const committedAll = cs.reduce((a, s) => a + (s.committed || 0), 0);
   const commitRate = cs.reduce((a, s) => a + (s.crate || 0), 0);
   const backlog = Math.max(0, filesDone - committedFiles);
   // Fleet metadata pressure: sealed shards awaiting the destination's ack.
@@ -1198,9 +1212,10 @@ function updateLive() {
   // decreases as copiers finish → the chart line crossed back on itself.
   const elapsed = runElapsedS();
   // True aggregate averages = totals / wall-clock. (Summing per-copier avgs
-  // over-counts — copiers don't each span the full wall-clock.)
-  const avgMiB = elapsed > 0 ? bytes / 2 ** 20 / elapsed : 0;
-  const avgCrate = elapsed > 0 ? committedFiles / elapsed : 0;
+  // over-counts — copiers don't each span the full wall-clock.) The fleet's
+  // averages, like its chart: every attempt.
+  const avgMiB = elapsed > 0 ? bytesRead / 2 ** 20 / elapsed : 0;
+  const avgCrate = elapsed > 0 ? committedAll / elapsed : 0;
 
   // Fleet count, top right.
   const counts = { running: 0, done: 0, failed: 0, canceled: 0, pending: 0 };
@@ -1362,7 +1377,7 @@ function bucketUrl(dst) {
 // After a stop, a file uploaded but not yet committed is not in the bucket:
 // `stopped` counts the committed files (when the image reports them).
 function copiedLine(note = "", stopped = false) {
-  const cs = Object.values(copierState);
+  const cs = lastAttempts();
   const bytes = cs.reduce((a, s) => a + (s.bytes || 0), 0);
   const files = cs.reduce((a, s) => a + (s.files || 0), 0);
   const committed = cs.reduce((a, s) => a + (s.committed || 0), 0);
