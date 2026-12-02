@@ -462,6 +462,7 @@ pub struct BucketClient {
     http: reqwest::Client,
     endpoint: String,
     token: String,
+    user_agent: String,
 }
 
 impl BucketClient {
@@ -493,7 +494,13 @@ impl BucketClient {
             http,
             endpoint,
             token,
+            user_agent: user_agent.to_string(),
         }
+    }
+
+    /// The `User-Agent` this client sends.
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
     }
 
     /// Send a request built by `build`, retrying transport failures
