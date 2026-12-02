@@ -35,7 +35,7 @@ The rule is AIMD, as in TCP: add slowly, cut by a factor. The rule watches the *
 target = 16                        # copiers allowed at once, within the plan's limit
 
 every minute, but not during the measure after a cut:
-    if the fleet filled its target at some point of that minute:
+    if the fleet filled its target at some point of that minute, and target < ceiling:
         target = min(target + 4, ceiling)
 
 while ranges are left to launch, measure 2 minutes, then again:
