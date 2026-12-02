@@ -1,6 +1,6 @@
 //! Top-level sync orchestrator.
 //!
-//! Phase 2: object_store streams S3 → CasUploader (xet-data CAS pipeline) →
+//! Phase 2: object_store streams S3 → CasUploader (hf-xet CAS pipeline) →
 //! collects XetFileInfo per file → pipelined batch commits on
 //! /api/buckets/{id}/batch (one per commit_chunk files, running in the
 //! background while later files keep uploading).

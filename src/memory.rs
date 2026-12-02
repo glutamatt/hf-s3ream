@@ -313,8 +313,7 @@ pub fn budget_bytes(limit: u64, max_xorb_uploads: usize) -> u64 {
 /// parallel GETs, up to `read_ahead_depth` finished parts in the queue to the
 /// cleaner, one part the reader is waiting to queue and one part the cleaner
 /// is working on. 0 for a single-GET read (`part_concurrency` 1), which
-/// streams small HTTP chunks: the cleaner's copy of each one is part of the
-/// xorb window.
+/// streams small HTTP chunks: xet keeps each one in the xorb window.
 pub fn parts_per_file(part_concurrency: usize) -> usize {
     if part_concurrency <= 1 {
         0

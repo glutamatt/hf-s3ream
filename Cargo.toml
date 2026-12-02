@@ -3,7 +3,7 @@ name = "hf-s3ream"
 version = "0.3.18"
 edition = "2021"
 license = "Apache-2.0"
-description = "Stream S3 prefixes into HuggingFace Buckets using xet-core, no disk staging."
+description = "Stream S3 prefixes into HuggingFace Buckets using the hf-xet crate, no disk staging."
 repository = "https://github.com/glutamatt/hf-s3ream"
 readme = "README.md"
 keywords = ["huggingface", "s3", "xet", "clone", "bucket"]
@@ -44,20 +44,19 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# CAS upload pipeline (lower-level xet-core workspace crates;
-# the public hf-xet crate is repo-only, doesn't expose bucket support).
-# The `version` keys don't change resolution (builds still use git branch=main);
-# they let `cargo package --no-verify` succeed, which requires a version
-# requirement on every git dep. The crates ARE published on crates.io at these
-# versions, but the published releases lag the APIs we use (XetContext, bucket
-# support) — hence the git pin. A full `cargo package` (with verify) strips
-# git specs when normalizing the manifest and therefore cannot build until
-# xet-core publishes those APIs.
-xet-client = { git = "https://github.com/huggingface/xet-core.git", tag = "v1.8.0", version = "1.8.0" }
-xet-data = { git = "https://github.com/huggingface/xet-core.git", tag = "v1.8.0", version = "1.8.0" }
-xet-runtime = { git = "https://github.com/huggingface/xet-core.git", tag = "v1.8.0", version = "1.8.0" }
-xet-core-structures = { git = "https://github.com/huggingface/xet-core.git", tag = "v1.8.0", version = "1.8.0" }
-async-trait = "0.1"
+# CAS upload pipeline: the public `hf-xet` crate (lib name `xet`), through its
+# `xet_session` API. 1.8.2 is the first release with xet-core#1098: a commit
+# succeeds after one of its stream uploads is aborted (xet-core#992). Our
+# per-file retry needs it.
+hf-xet = "1.8.2"
+
+[dev-dependencies]
+# Two crates under hf-xet, at the same version (so the same build), for one
+# contract test in brake.rs: it runs xet's real retry wrapper against a local
+# server. The public API does not expose the retry wrapper.
+xet-client = "1.8.2"
+xet-runtime = "1.8.2"
+tempfile = "3"
 
 [profile.release]
 lto = "thin"

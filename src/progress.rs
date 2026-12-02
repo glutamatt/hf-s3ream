@@ -5,7 +5,7 @@
 //! `s3_bytes` counts bytes received from S3 (credited per chunk, including
 //! bytes re-read by retries — it measures transport work, not progress);
 //! `hf_bytes` counts bytes accepted by the xet CAS pipeline (credited per
-//! `add_data`). They normally advance in lockstep, one chunk apart per file;
+//! stream write). They normally advance in lockstep, one chunk apart per file;
 //! a single-sided stall points at the S3 read side vs the CAS upload side.
 //!
 //! The watchdog: every stats tick where BOTH counters are flat while work is
@@ -65,7 +65,7 @@ pub struct InflightFile {
     pub size: u64,
     /// Bytes received from S3 for this attempt.
     read: AtomicU64,
-    /// Bytes accepted by the CAS pipeline (`add_data`) for this attempt.
+    /// Bytes accepted by the CAS pipeline (stream writes) for this attempt.
     ingested: AtomicU64,
     /// Millis since `Metrics::started` of the last byte moved (either side).
     last_progress_ms: AtomicU64,
@@ -88,7 +88,7 @@ pub struct Metrics {
     started: Instant,
     /// Bytes received from S3 (transport bytes: retried reads count again).
     pub s3_bytes: AtomicU64,
-    /// Bytes accepted by the xet CAS pipeline via `add_data`.
+    /// Bytes accepted by the xet CAS pipeline (stream writes).
     pub hf_bytes: AtomicU64,
     /// Files fully uploaded (their ops queued for commit).
     pub files_done: AtomicU64,

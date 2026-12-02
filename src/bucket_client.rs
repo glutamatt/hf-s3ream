@@ -10,6 +10,7 @@
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,9 @@ use tracing::warn;
 use url::Url;
 
 use crate::BucketRef;
+
+/// Our `User-Agent` toward the Hub.
+const HF_S3REAM_USER_AGENT: &str = concat!("hf-s3ream/", env!("CARGO_PKG_VERSION"));
 
 /// Response from `/api/buckets/{id}/xet-write-token`. Mirrors hf-mount's `CasTokenInfo`.
 #[derive(Debug, Clone, Deserialize)]
@@ -449,7 +453,7 @@ impl BucketClient {
         // the TCP path alive, and don't reuse long-idle pooled connections
         // (a NAT that silently dropped one turns reuse into a hang).
         let http = reqwest::Client::builder()
-            .user_agent(concat!("hf-s3ream/", env!("CARGO_PKG_VERSION")))
+            .user_agent(HF_S3REAM_USER_AGENT)
             .timeout(Duration::from_secs(180))
             .connect_timeout(Duration::from_secs(10))
             .tcp_keepalive(Duration::from_secs(30))
@@ -517,13 +521,31 @@ impl BucketClient {
         }
     }
 
-    /// GET /api/buckets/{id}/xet-write-token — returns CAS endpoint + JWT.
-    pub async fn get_cas_write_token(&self, bucket: &BucketRef) -> Result<CasTokenInfo> {
-        let url = format!(
+    fn xet_write_token_url(&self, bucket: &BucketRef) -> String {
+        format!(
             "{}/api/buckets/{}/xet-write-token",
             self.endpoint,
             bucket.id()
-        );
+        )
+    }
+
+    /// The `xet-write-token` route of [`Self::get_cas_write_token`] and the
+    /// headers to call it, for xet's own token refresher: the same request,
+    /// with our `User-Agent`. Its JSON answer (`casUrl`, `exp`, `accessToken`)
+    /// is the one xet expects from a refresh route.
+    pub fn xet_write_token_route(&self, bucket: &BucketRef) -> Result<(String, HeaderMap)> {
+        let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.token))
+            .context("the Hub token is not a valid header value")?;
+        auth.set_sensitive(true);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, auth);
+        headers.insert(USER_AGENT, HeaderValue::from_static(HF_S3REAM_USER_AGENT));
+        Ok((self.xet_write_token_url(bucket), headers))
+    }
+
+    /// GET /api/buckets/{id}/xet-write-token — returns CAS endpoint + JWT.
+    pub async fn get_cas_write_token(&self, bucket: &BucketRef) -> Result<CasTokenInfo> {
+        let url = self.xet_write_token_url(bucket);
         let resp = self
             .send_retry(
                 || self.http.get(&url).bearer_auth(&self.token),
@@ -709,6 +731,28 @@ impl BucketClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// xet refreshes the CAS token with the same request as
+    /// `get_cas_write_token`: same URL, our Hub token, our User-Agent.
+    #[test]
+    fn the_xet_token_route_is_our_write_token_request() {
+        let client = BucketClient::new("https://hub.example".into(), "hf_secret".into());
+        let bucket = BucketRef {
+            org: "org".into(),
+            name: "b".into(),
+            path: String::new(),
+        };
+        let (url, headers) = client.xet_write_token_route(&bucket).unwrap();
+        assert_eq!(url, "https://hub.example/api/buckets/org/b/xet-write-token");
+        assert_eq!(headers.len(), 2);
+        let auth = headers.get(AUTHORIZATION).unwrap();
+        assert_eq!(auth, "Bearer hf_secret");
+        assert!(auth.is_sensitive());
+        assert_eq!(headers.get(USER_AGENT).unwrap(), HF_S3REAM_USER_AGENT);
+
+        let bad = BucketClient::new("https://hub.example".into(), "bad\ntoken".into());
+        assert!(bad.xet_write_token_route(&bucket).is_err());
+    }
 
     fn add(path: &str) -> BatchOp {
         BatchOp::AddFile {
