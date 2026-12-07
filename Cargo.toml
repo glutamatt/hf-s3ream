@@ -29,7 +29,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # aws-sdk-s3 returns raw String keys with no parsing.
 object_store = { version = "0.13", features = ["aws"] }
 aws-config = "1"
-aws-sdk-s3 = "1"
+# The default features minus `rustls`: that one adds the legacy hyper 0.14 +
+# rustls 0.21 client, which no longer gets security fixes. The SDK does not use it
+# under `BehaviorVersion::latest()`: `default-https-client` (hyper 1 + rustls 0.23)
+# takes precedence.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 url = "2"
 futures = "0.3"
 bytes = "1"
