@@ -14,12 +14,10 @@
 FROM rust:slim-bookworm AS builder
 WORKDIR /build
 
-# pkg-config + ca-certificates for cargo's HTTPS fetches; git for the
-# xet-core git dependencies pinned in Cargo.lock.
+# pkg-config + ca-certificates for cargo's HTTPS fetches.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
         ca-certificates \
-        git \
     && rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock ./
