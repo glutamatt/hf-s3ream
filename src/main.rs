@@ -1,8 +1,8 @@
 //! hf-s3ream — stream S3 prefixes into HuggingFace Buckets.
 //!
-//! Architecture: object_store streams S3 GETs into xet-data's CAS upload pipeline
-//! via SingleFileCleaner.add_data(); on completion of all files, a single batched
-//! commit is sent to /api/buckets/{id}/batch.
+//! Architecture: object_store streams S3 GETs into the CAS upload pipeline of
+//! the hf-xet crate (one stream upload per file, `cas_uploader.rs`); each
+//! commit chunk of files is then sent in one batch to /api/buckets/{id}/batch.
 //!
 //! No disk staging in the hot path. Memory per active file: the S3 parts being
 //! read or queued for the cleaner, plus the xorb formation window (~64-128

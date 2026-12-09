@@ -28,7 +28,7 @@
 //!   fast to 90 % of it, then by small steps. (Halving and holding 30 s, as
 //!   Reno does, took a fleet of 64 from ~70 to ~5 GiB/s on a real run, and it
 //!   came back slowly: every copier cut at once.)
-//! - [`Limiter`]: a token bucket in front of `add_data`, set by the controller.
+//! - [`Limiter`]: a token bucket in front of the xet stream writes, set by the controller.
 //!
 //! The fleet needs no coordination: all copiers see the same CAS, so they
 //! brake together. How much the fleet pushes in all is the planner's job: it
