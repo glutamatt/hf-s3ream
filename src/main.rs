@@ -184,7 +184,7 @@ struct Cli {
     range_keys: u64,
 
     /// Container image the spawned copiers run (should match this binary's build).
-    #[arg(long, default_value = "ghcr.io/glutamatt/hf-s3ream:v0.3.18")]
+    #[arg(long, default_value = "ghcr.io/glutamatt/hf-s3ream:v0.3.19")]
     copier_image: String,
 
     /// HF Jobs flavor for spawned copiers.
