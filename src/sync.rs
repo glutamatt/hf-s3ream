@@ -228,7 +228,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         let listed_before_page = listed;
         // Pass 1: filter the page down to the keys to copy. --skip-existing then
         // looks up exactly these keys, so it cannot disagree with the filters.
-        let mut page_keys: Vec<(String, u64, Option<DateTime>)> = Vec::new();
+        let mut page_keys: Vec<(String, Path, u64, Option<DateTime>)> = Vec::new();
         let mut range_end = false;
         for obj in page.contents() {
             let raw_key = match obj.key() {
@@ -244,21 +244,21 @@ pub async fn run(cfg: Config) -> Result<()> {
                 }
             }
             listed += 1;
-            match filter_key(&raw_key, &prefix, exclude.as_ref()) {
-                KeyFilter::Keep => {}
+            let path = match filter_key(&raw_key, &prefix, exclude.as_ref()) {
+                KeyFilter::Keep(path) => path,
                 KeyFilter::Skip => continue,
                 // We can't pre-scan in a stream, so skip+count (was: refuse
                 // the whole clone).
                 KeyFilter::Invalid => {
                     skipped_invalid += 1;
                     if skipped_invalid <= 10 {
-                        warn!(key = %raw_key, "skipping S3 key with empty path segment (invalid for object_store)");
+                        warn!(key = %raw_key, "skipping S3 key that object_store cannot address (empty, `.` or `..` path segment, or a control character)");
                     }
                     continue;
                 }
-            }
+            };
             let size = obj.size().unwrap_or(0).max(0) as u64;
-            page_keys.push((raw_key, size, obj.last_modified().copied()));
+            page_keys.push((raw_key, path, size, obj.last_modified().copied()));
         }
         // --skip-existing: one destination lookup per list page (≤1000 keys), so
         // the check streams with the listing — no index of the whole destination.
@@ -266,7 +266,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         let existing: Vec<bool> = if cfg.skip_existing {
             let dest_paths: Vec<String> = page_keys
                 .iter()
-                .map(|(key, _, _)| {
+                .map(|(key, _, _, _)| {
                     destination_path(&cfg.dest_bucket.path, &relative_key_path(key, &prefix))
                 })
                 .collect();
@@ -277,13 +277,13 @@ pub async fn run(cfg: Config) -> Result<()> {
             dest_paths
                 .iter()
                 .zip(&page_keys)
-                .map(|(path, (_, size, _))| is_existing(&dest_sizes, path, *size))
+                .map(|(path, (_, _, size, _))| is_existing(&dest_sizes, path, *size))
                 .collect()
         } else {
             vec![false; page_keys.len()]
         };
         // Pass 2: queue what is left.
-        for ((raw_key, size, modified), exists) in page_keys.into_iter().zip(existing) {
+        for ((raw_key, path, size, modified), exists) in page_keys.into_iter().zip(existing) {
             // Before the --limit-gib accounting: a skipped file is neither kept
             // nor queued, so it must not eat the byte budget.
             if exists {
@@ -314,7 +314,6 @@ pub async fn run(cfg: Config) -> Result<()> {
                 let b = (64 - size.max(1).leading_zeros()) as usize;
                 hist[b.min(63)] += 1;
             } else {
-                let path = Path::from_iter(raw_key.split('/'));
                 let obj = S3Object {
                     key: raw_key,
                     path,
@@ -1268,7 +1267,7 @@ impl Planner {
                 };
                 listed += 1;
                 match filter_key(&raw_key, &source.prefix, exclude) {
-                    KeyFilter::Keep => {}
+                    KeyFilter::Keep(_) => {}
                     KeyFilter::Skip => continue,
                     KeyFilter::Invalid => {
                         skipped_invalid += 1;
@@ -2055,8 +2054,8 @@ async fn upload_one_attempt(
     // uses it for the zero-progress stall-abort).
     file: &Arc<InflightFile>,
 ) -> Result<UploadOutcome> {
-    // Use the Path captured at list time — never reconstruct from a string,
-    // because Path::from(s) treats `s` as raw and re-encodes special chars.
+    // The Path made at list time by `s3_path`: see there why it is never
+    // rebuilt from the key with `Path::from`.
     let path = &obj.path;
 
     // Choose between single-GET stream and multipart parallel ranged reads.
@@ -2220,9 +2219,8 @@ pub struct S3Object {
     /// Decoded key: original raw characters as they appear in S3, used for the
     /// dest-bucket file path and human-readable logs.
     pub key: String,
-    /// object_store Path holding the *encoded* representation. Used directly
-    /// in store.get / get_range so we never re-encode (which would turn
-    /// `Batch_%23128` into `Batch_%2523128` → S3 NoSuchKey).
+    /// The object_store Path of the key, from [`s3_path`]: store.get and
+    /// get_range use it as it is.
     pub path: Path,
     pub size: u64,
 }
@@ -2528,11 +2526,12 @@ fn map_object_store_error(e: object_store::Error) -> anyhow::Error {
 /// the destination check, so all three agree on what is planned.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum KeyFilter {
-    Keep,
+    /// To copy, with the object_store Path that reads it ([`s3_path`]).
+    Keep(Path),
     /// Outside the prefix, or matched by --exclude.
     Skip,
-    /// An empty `//` segment: valid in S3, not representable as an
-    /// object_store Path. Skipped and counted.
+    /// Valid in S3, but object_store cannot address it ([`s3_path`]).
+    /// Skipped and counted.
     Invalid,
 }
 
@@ -2540,14 +2539,33 @@ pub(crate) fn filter_key(key: &str, prefix: &str, exclude: Option<&globset::Glob
     if !key_belongs_to_prefix(key, prefix) {
         return KeyFilter::Skip;
     }
-    let parts: Vec<&str> = key.split('/').collect();
-    if parts.iter().any(|p| p.is_empty()) && parts != [""] {
+    let Some(path) = s3_path(key) else {
         return KeyFilter::Invalid;
-    }
+    };
     if exclude.is_some_and(|set| set.is_match(key)) {
         return KeyFilter::Skip;
     }
-    KeyFilter::Keep
+    KeyFilter::Keep(path)
+}
+
+/// The object_store Path that reads `key` from S3, or None when object_store
+/// cannot address the key: an empty path segment (`a//b`, a `/` at the start
+/// or the end, as in a folder marker), a `.` or `..` segment, or a control
+/// character.
+///
+/// `Path::parse` keeps the characters of the key as they are, and the S3
+/// client percent-encodes them once, in the request URL. `Path::from` and
+/// `Path::from_iter` percent-encode some characters first (`{`, `}`, `%`, `#`,
+/// `[`, `]`, `~`, `^`, `|`, `<`, `>`, `\`, `` ` ``, `"`, `*`, `?`), so the
+/// client encodes them a second time: the request then names another key
+/// (`{` becomes `%257B`, read by S3 as `%7B`), and S3 answers 404.
+pub(crate) fn s3_path(key: &str) -> Option<Path> {
+    // Path::parse removes one `/` at the start and at the end of the key: the
+    // path would then name another key.
+    if key.split('/').any(str::is_empty) {
+        return None;
+    }
+    Path::parse(key).ok()
 }
 
 fn key_belongs_to_prefix(key: &str, prefix: &str) -> bool {
@@ -2739,13 +2757,83 @@ mod tests {
     fn filter_key_checks_prefix_then_segments_then_excludes() {
         let exclude = build_globset(&["*decay*".to_string()]).unwrap();
         let ex = exclude.as_ref();
-        assert_eq!(filter_key("foo/a", "foo/", ex), KeyFilter::Keep);
+        let keep = |key: &str| KeyFilter::Keep(Path::parse(key).unwrap());
+        assert_eq!(filter_key("foo/a", "foo/", ex), keep("foo/a"));
         assert_eq!(filter_key("foobar/a", "foo", ex), KeyFilter::Skip);
         assert_eq!(filter_key("foo//a", "foo/", ex), KeyFilter::Invalid);
         // Invalid wins over excluded: it is counted as skipped_invalid.
         assert_eq!(filter_key("foo//decay", "foo/", ex), KeyFilter::Invalid);
         assert_eq!(filter_key("foo/decay-1", "foo/", ex), KeyFilter::Skip);
-        assert_eq!(filter_key("foo/decay-1", "foo/", None), KeyFilter::Keep);
+        assert_eq!(filter_key("foo/decay-1", "foo/", None), keep("foo/decay-1"));
+    }
+
+    /// The Path keeps the key as it is: the S3 client encodes it once, in the
+    /// request URL. A key with `{ }` was skipped as a 404 when the Path
+    /// encoded these characters a first time.
+    #[test]
+    fn the_s3_path_keeps_the_characters_of_the_key() {
+        for key in [
+            "nouamane/dummy_checkpoint_{local_rank}_{world_rank}.pt",
+            "a/Batch_%23128",
+            "a/[x]~y#z|w^v<u>t\\s`r\"q*p?o",
+            "a/espace et é.bin",
+        ] {
+            assert_eq!(s3_path(key).unwrap().as_ref(), key);
+        }
+    }
+
+    /// The GET that S3 receives names the key of the listing: each special
+    /// character is percent-encoded once. A local server stands in for S3
+    /// and records the request line.
+    #[tokio::test]
+    async fn the_s3_get_asks_for_the_listed_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = vec![0u8; 8192];
+                let n = sock.read(&mut req).await.unwrap();
+                let head = String::from_utf8_lossy(&req[..n]).to_string();
+                let line = head.lines().next().unwrap_or_default().to_string();
+                seen_tx.send(line).unwrap();
+                let body = "x";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nlast-modified: Thu, 10 Dec 2026 00:00:00 GMT\r\netag: \"e\"\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("b")
+            .with_region("us-east-1")
+            .with_endpoint(format!("http://{addr}"))
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .build()
+            .unwrap();
+        let key = "nouamane/dummy_checkpoint_{local_rank}_{world_rank}.pt";
+        let KeyFilter::Keep(path) = filter_key(key, "", None) else {
+            panic!("{key} must be kept");
+        };
+        store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(
+            seen_rx.recv().await.unwrap(),
+            "GET /b/nouamane/dummy_checkpoint_%7Blocal_rank%7D_%7Bworld_rank%7D.pt HTTP/1.1"
+        );
+    }
+
+    /// Keys that the Path cannot name as they are: skipped as invalid, never
+    /// read as another key.
+    #[test]
+    fn keys_object_store_cannot_address_have_no_s3_path() {
+        for key in ["a//b", "/a", "folder/", "a/./b", "a/../b", "a/b\nc", ""] {
+            assert_eq!(s3_path(key), None, "{key:?}");
+        }
+        assert_eq!(filter_key("fmom/", "", None), KeyFilter::Invalid);
     }
 
     /// A re-run with --skip-existing copies few keys, but the destination
