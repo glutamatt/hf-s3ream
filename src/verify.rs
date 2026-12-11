@@ -560,7 +560,7 @@ async fn check_range(
                 range_end = true;
                 break;
             }
-            if filter_key(key, &source.prefix, exclude) == KeyFilter::Keep {
+            if matches!(filter_key(key, &source.prefix, exclude), KeyFilter::Keep(_)) {
                 objects.push(SourceObject {
                     key: key.to_string(),
                     dest_path: destination_path(
