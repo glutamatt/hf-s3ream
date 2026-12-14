@@ -12,13 +12,13 @@ hf_oauth_scopes:
   - contribute-repos
   - write-repos
   - read-billing
-short_description: Stream an S3 prefix into a HuggingFace Bucket, on HF Jobs.
+short_description: Stream an S3 or GCS prefix into an HF Bucket, on HF Jobs.
 ---
 
-# hf-s3ream — S3 → HuggingFace Bucket, on HF Jobs
+# hf-s3ream — S3 or Google Cloud Storage → HuggingFace Bucket, on HF Jobs
 
 Web front-end for [hf-s3ream](https://github.com/glutamatt/hf-s3ream). Sign in
-with Hugging Face, give an S3 prefix and a destination bucket, and the page
+with Hugging Face, give an S3 or a Google Cloud Storage prefix and a destination bucket, and the page
 starts the copy on **HF Jobs** for you. You need no CLI, and nothing runs on
 your machine.
 
