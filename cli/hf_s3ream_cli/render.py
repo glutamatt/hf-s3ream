@@ -296,16 +296,17 @@ class TuiUI:
         self._p(f"  [green]✓[/] Bucket [bold]{ev['bucket']}[/] {what}")
 
     def _ev_source(self, ev):
+        where = "Google Cloud Storage" if ev.get("provider") == "gcs" else ev["region"]
         if ev.get("partial"):
             mins = (ev.get("listed_in_s") or 120) // 60
             self._p(
-                f"  [green]✓[/] Source read from HF Jobs · {ev['region']} · "
+                f"  [green]✓[/] Source read from HF Jobs · {where} · "
                 f"[bold]{ev['files']:,}+[/] files · [bold]{fmt_bytes(ev['bytes'])}+[/] "
                 f"[dim](listing stopped after {mins} min: the planner lists the rest)[/]"
             )
             return
         self._p(
-            f"  [green]✓[/] Source read from HF Jobs · {ev['region']} · "
+            f"  [green]✓[/] Source read from HF Jobs · {where} · "
             f"[bold]{ev['files']:,}[/] files · [bold]{fmt_bytes(ev['bytes'])}[/]"
         )
 

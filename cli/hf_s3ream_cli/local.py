@@ -21,7 +21,16 @@ from .events import Exit, Fail
 
 # Forwarded to the container when set.
 PREFIXES = ("AWS_", "HF_XET_", "HF_S3REAM_")
-NAMES = {"HF_TOKEN", "HF_ENDPOINT", "COMMIT_CHUNK", "COMMIT_GIB", "RUST_LOG", "RUST_BACKTRACE"}
+NAMES = {
+    "HF_TOKEN",
+    "HF_ENDPOINT",
+    "COMMIT_CHUNK",
+    "COMMIT_GIB",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    hub.GCS_HMAC_ID,
+    hub.GCS_HMAC_SECRET,
+}
 # Not forwarded: names and paths that only mean something on this machine,
 # AWS_DEFAULT_REGION (often a shell-wide default: the binary detects the
 # bucket's region itself, AWS_REGION forces it), and the settings a planner
@@ -55,16 +64,20 @@ PLATFORM = "linux/amd64"  # the only platform the image is built for (release.ym
 
 
 AWS_KEYS = {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"}
+GCS_KEYS = {hub.GCS_HMAC_ID, hub.GCS_HMAC_SECRET}
 
 
-def forwarded(env: dict[str, str], anonymous: bool = False) -> list[str]:
+def forwarded(env: dict[str, str], anonymous: bool = False, gcs: bool = False) -> list[str]:
     """The names of the variables the container gets, sorted. A public read
-    gets no AWS key, as on HF Jobs."""
+    gets no key, as on HF Jobs. A gs:// source gets its HMAC key, and no AWS
+    key: it never signs with one."""
     out = []
     for name, value in env.items():
         if not value or name in NOT_FORWARDED or name.startswith(NOT_FORWARDED_PREFIXES):
             continue
-        if anonymous and name in AWS_KEYS:
+        if (anonymous or gcs) and name in AWS_KEYS:
+            continue
+        if (anonymous or not gcs) and name in GCS_KEYS:
             continue
         if name in NAMES or name.startswith(PREFIXES):
             out.append(name)
@@ -150,8 +163,8 @@ def run(
     env = dict(os.environ if env is None else env)
     out, err = out or sys.stdout, err or sys.stderr
     check_args(args)
-    if not args.source.startswith("s3://"):
-        raise Fail("usage", "the source must be an S3 URL", Exit.USAGE, "write it as s3://bucket/prefix/")
+    hub.check_source(args.source)
+    hub.check_region_option(args.source, passed)
     hub.split_dest(args.dest, "-")
     docker = which("docker") or "docker"
     if not args.print_command:
@@ -168,14 +181,21 @@ def run(
         raise Fail("auth", f"could not read your Hugging Face account: {e}", Exit.AUTH, "run `hf auth login`") from e
     dest = hub.full_dest(args.dest, user)
     anonymous = args.no_sign_request or is_truthy(env.get("AWS_NO_SIGN_REQUEST"))
-    aws, expires = hub.aws_secrets(anonymous, env=env)
-    env.update(aws)
+    gcs = hub.is_gcs(args.source)
+    key_note = expires = None
+    if gcs:
+        creds, key_note = hub.gcs_secrets(anonymous, run=run_cmd, env=env)
+    else:
+        creds, expires = hub.aws_secrets(anonymous, env=env)
+    env.update(creds)
 
     def note(text: str) -> None:
         print(f"hf s3ream: {text}", file=err)
 
-    if anonymous and (unused := hub.ignored_credentials(env)):
+    if anonymous and (unused := hub.ignored_credentials(env, gcs=gcs)):
         note(hub.ignored_credentials_message(unused))
+    if key_note:
+        note(key_note)
 
     if expires:
         note(f"the AWS credentials expire at {expires}: the copy must end before")
@@ -201,7 +221,7 @@ def run(
     if tty is None:
         tty = sys.stdin.isatty() and out.isatty()
     cmd = docker_command(
-        docker, args.image, args.source, dest, binary_args, forwarded(env, anonymous), args.docker_arg or [], tty
+        docker, args.image, args.source, dest, binary_args, forwarded(env, anonymous, gcs), args.docker_arg or [], tty
     )
     if args.print_command:
         print(shlex.join(cmd), file=out)

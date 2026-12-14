@@ -14,7 +14,7 @@ import {
 
 const HF = "https://huggingface.co";
 // Released image the planner and copiers run. Bump alongside each vX.Y.Z tag.
-const IMAGE = "ghcr.io/glutamatt/hf-s3ream:v0.3.20";
+const IMAGE = "ghcr.io/glutamatt/hf-s3ream:v0.3.21";
 const RUST_LOG = "hf_s3ream=info,xet_data=warn,xet_client=warn";
 const PART_BYTES = 16 * 1024 * 1024;
 // The dry-run only lists metadata: a normal bucket finishes in seconds. The
@@ -258,6 +258,33 @@ $("public").addEventListener("change", () => {
 // at load so the switch and the fields never disagree.
 applySourceMode();
 
+// ---------- source service ----------
+// The source scheme picks the service, as in the binary (src/source.rs):
+// s3:// is S3, gs:// is Google Cloud Storage, read through its S3-compatible
+// API with an HMAC key. `#form.gcs` swaps the credential labels and hides the
+// AWS-only fields (style.css); the two key inputs stay the same.
+const isGcs = (src) => /^gs:\/\//.test(src.trim());
+const gcsSource = () => isGcs($("src").value);
+const sourceName = (src) => (isGcs(src) ? "Cloud Storage" : "S3");
+// gcloud's env vars for the HMAC key (properties storage/gs_xml_*).
+const GCS_HMAC_ID = "CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID";
+const GCS_HMAC_SECRET = "CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY";
+function applySourceService() { $("form").classList.toggle("gcs", gcsSource()); }
+$("src").addEventListener("input", applySourceService);
+applySourceService();
+
+// A plan is for the source, the access mode and the keys it was checked with.
+// Change any of them and Run waits for a new Analyze: a Run must never send
+// the keys of one service to the other (s3:// analyzed, then gs:// typed).
+// `planInputs` counts the changes: an Analyze or a Run that started before
+// one ends without using its result.
+let planInputs = 0;
+const INPUTS_CHANGED = "the source, the access mode or the keys changed meanwhile — run Analyze again";
+function planOutdated() { planInputs++; lastPlan = null; $("run").disabled = true; }
+for (const id of ["src", "public", "ak", "sk", "st"]) {
+  $(id).addEventListener(id === "public" ? "change" : "input", planOutdated);
+}
+
 // Launch one Job via @huggingface/hub. `extra` = extra hf-s3ream args.
 // Returns {id, createdAt}: the Job id, and its creation in ms (null if unknown).
 async function runJob({ src, dst, extra = [], flavor, timeoutSeconds, secrets, labels, dryRun = false }) {
@@ -272,7 +299,7 @@ async function runJob({ src, dst, extra = [], flavor, timeoutSeconds, secrets, l
   // The planner forwards the resolved region to its copiers via --aws-region.
   const environment = { RUST_LOG };
   const region = $("region").value.trim();
-  if (region) environment.AWS_REGION = region;
+  if (region && !isGcs(src)) environment.AWS_REGION = region;
   const job = await hubRunJob({
     accessToken: token,
     namespace: userNs,
@@ -287,11 +314,18 @@ async function runJob({ src, dst, extra = [], flavor, timeoutSeconds, secrets, l
   return { id: job.id || job._id || job.jobId, createdAt: Date.parse(job.createdAt) || null };
 }
 
-// Job secrets: the HF token always; the AWS credentials only when the source
-// is read with them — a public source sends nothing AWS-side.
-function collectSecrets() {
+// Job secrets: the HF token always; the source credentials only when the
+// source is read with them — a public source sends none. A gs:// source (the
+// `src` the Job reads) sends its HMAC key under gcloud's names, the ones the
+// binary reads.
+function collectSecrets(src) {
   const s = { HF_TOKEN: token };
   if (publicSource()) return s;
+  if (isGcs(src)) {
+    s[GCS_HMAC_ID] = $("ak").value.trim();
+    s[GCS_HMAC_SECRET] = $("sk").value.trim();
+    return s;
+  }
   s.AWS_ACCESS_KEY_ID = $("ak").value.trim();
   s.AWS_SECRET_ACCESS_KEY = $("sk").value.trim();
   if ($("st").value.trim()) s.AWS_SESSION_TOKEN = $("st").value.trim();
@@ -454,6 +488,14 @@ function noSuchBucket(lines) { return !!lines && lines.some((l) => l.startsWith(
 // us-east-1, and on a bucket that lives elsewhere every list call then fails:
 // the fix is the "AWS region" field under Advanced, so name it instead of
 // sending people back to their keys.
+// A gs:// source: the binary says why in Cloud Storage terms, in the first
+// line of its error, which then starts with "Cloud Storage " (src/source.rs);
+// else the key is the usual suspect.
+function gcsFailureHint(lines, anon) {
+  if (lines && lines.length > 1 && lines[0].startsWith("Cloud Storage ")) return lines[0].replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+  return anon ? "the bucket must allow anonymous reads" : "check the HMAC key";
+}
+
 function s3FailureHint(anon, regionFallback) {
   if (regionFallback) {
     return "region could not be auto-detected, so us-east-1 was assumed — set “AWS region” under Advanced if the bucket lives elsewhere" +
@@ -465,11 +507,13 @@ function s3FailureHint(anon, regionFallback) {
 }
 
 $("analyze").onclick = async () => {
+  const gen = planInputs;
   const src = $("src").value.trim();
   const dst = $("dst").value.trim();
   $("form-msg").textContent = "";
-  if (!/^s3:\/\//.test(src)) return (($("form-msg").textContent = "source must be s3://bucket/prefix/"), ($("form-msg").className = "msg err"));
-  if (!publicSource() && (!$("ak").value.trim() || !$("sk").value.trim())) return (($("form-msg").textContent = "AWS access key + secret are required — or switch on “Public bucket” for a source that allows anonymous reads"), ($("form-msg").className = "msg err"));
+  if (!/^(s3|gs):\/\//.test(src)) return (($("form-msg").textContent = "source must be s3://bucket/prefix/ or gs://bucket/prefix/"), ($("form-msg").className = "msg err"));
+  const keys = isGcs(src) ? "HMAC access ID + secret are" : "AWS access key + secret are";
+  if (!publicSource() && (!$("ak").value.trim() || !$("sk").value.trim())) return (($("form-msg").textContent = `${keys} required — or switch on “Public bucket” for a source that allows anonymous reads`), ($("form-msg").className = "msg err"));
   if (!tokenOutlives(DRY_RUN_TIMEOUT_S, "the dry-run")) return;
   if (!(await accountCanRunJobs())) return;
 
@@ -479,7 +523,7 @@ $("analyze").onclick = async () => {
   const lines = {
     bucket: checkLine("run", "creating / checking destination bucket…"),
     billing: canPay ? checkLine("ok", `billing — Jobs run on <b>${userNs}</b>'s account, billed per started minute`) : "",
-    job: checkLine("run", `launching dry-run (${publicSource() ? "anonymous " : ""}S3 read + region + size)…`),
+    job: checkLine("run", `launching dry-run (${publicSource() ? "anonymous " : ""}${sourceName(src)} read${isGcs(src) ? "" : " + region"} + size)…`),
   };
   const render = () => (checks.innerHTML = lines.bucket + lines.billing + lines.job);
   render();
@@ -498,10 +542,14 @@ $("analyze").onclick = async () => {
   // describe the run that happened, not the switch as it is now. Read in the
   // same synchronous step as collectSecrets() and runJob() just below.
   const anon = publicSource();
+  if (gen !== planInputs) {
+    lines.job = checkLine("err", INPUTS_CHANGED); render();
+    $("analyze").disabled = false; return;
+  }
   try {
     const { id } = await runJob({
       src, dst, extra: ["--dry-run-max-secs", String(DRY_RUN_LIST_S)], flavor: "cpu-basic",
-      timeoutSeconds: DRY_RUN_TIMEOUT_S, secrets: collectSecrets(), dryRun: true,
+      timeoutSeconds: DRY_RUN_TIMEOUT_S, secrets: collectSecrets(src), dryRun: true,
     });
     lines.job = checkLine("run", `dry-run job <code>${id}</code> starting…`); render();
     const follow_ = new AbortController();
@@ -549,13 +597,18 @@ $("analyze").onclick = async () => {
   if (!stats || !plan) {
     lines.job = checkLine("err", stats
       ? `the image ${IMAGE} prints no plan (DRYRUN_PLAN): it is older than this page`
-      : `dry-run returned no stats — S3 access failed${failureCause(errLines)} (${noSuchBucket(errLines) ? "check the bucket name" : s3FailureHint(anon, regionFallback)}).`);
+      : `dry-run returned no stats — ${sourceName(src)} access failed${failureCause(errLines)} (${isGcs(src) ? gcsFailureHint(errLines, anon) : noSuchBucket(errLines) ? "check the bucket name" : s3FailureHint(anon, regionFallback)}).`);
     render();
     $("analyze").disabled = false; return;
   }
+  // The form changed during the dry-run: its result is not for these inputs.
+  if (gen !== planInputs) {
+    lines.job = checkLine("err", INPUTS_CHANGED); render();
+    $("analyze").disabled = false; return;
+  }
   lines.job = plan.partial
-    ? checkLine("ok", `S3 read OK — listed <b>${stats.count.toLocaleString()}+</b> objects in ${DRY_RUN_LIST_S / 60} min, then stopped: the planner lists the rest`)
-    : checkLine("ok", `S3 read OK — listed <b>${stats.count.toLocaleString()}</b> objects`);
+    ? checkLine("ok", `${sourceName(src)} read OK — listed <b>${stats.count.toLocaleString()}+</b> objects in ${DRY_RUN_LIST_S / 60} min, then stopped: the planner lists the rest`)
+    : checkLine("ok", `${sourceName(src)} read OK — listed <b>${stats.count.toLocaleString()}</b> objects`);
   render();
   showPlan(stats, plan, src, bucketOk);
   $("analyze").disabled = false; $("run").disabled = false;
@@ -565,7 +618,7 @@ $("analyze").onclick = async () => {
 // and DRYRUN_PLAN. `bucketOk` false = the write-token check failed inside the Job.
 function showPlan(stats, p, src, bucketOk) {
   applyPlan(p);
-  if (stats.region && !$("region").value.trim()) $("region").value = stats.region;
+  if (stats.region && !isGcs(src) && !$("region").value.trim()) $("region").value = stats.region;
   lastPlan = { src, plan: p };
   const more = p.partial ? "+" : "";
   $("stats").innerHTML = statCells([
@@ -649,6 +702,7 @@ let runAbort = new AbortController();
 const rangesSeen = new Set();
 let runFlavor = "";     // copier flavor of this run
 let runDst = "";        // destination of this run (the banner links to the bucket)
+let runSrc = "";        // source of this run (S3 or Cloud Storage, in the labels)
 let runEstimate = null; // {usd, usdNum} of the launched plan; null when there is none (see Run)
 // The person's pick on the Bytes/s ↔ Files/s switch; null = follow the regime.
 let metricChoice = null;
@@ -959,7 +1013,7 @@ function updateTip() {
     r.append(k, b, l); tip.appendChild(r);
   };
   const unit = byteUnit();
-  row(heroMetric() === "bytes" ? C.line : C.s1, `${fmtRate(p.s3, unit)} ${unit}`, "S3 read");
+  row(heroMetric() === "bytes" ? C.line : C.s1, `${fmtRate(p.s3, unit)} ${unit}`, `${sourceName(runSrc)} read`);
   if (hasHf) row(C.s2, `${fmtRate(p.hf || 0, unit)} ${unit}`, "upload");
   if (hasCommit) row(heroMetric() === "files" ? C.line : C.muted, `${fmtCount(p.cr || 0)} files/s`, "committed");
   tip.classList.remove("hidden");
@@ -1254,7 +1308,7 @@ function updateLive() {
     $("r-hero-unit").textContent = copyDone ? `${unit} average` : unit;
     $("r-hero-sub").innerHTML = copyDone
       ? `peak <b>${fmtRate(peakSpeed, unit)}</b> · ${fmtDur(elapsed)}`
-      : `peak <b>${fmtRate(peakSpeed, unit)}</b> · avg <b>${fmtRate(avgMiB, unit)}</b> · S3 → bucket`;
+      : `peak <b>${fmtRate(peakSpeed, unit)}</b> · avg <b>${fmtRate(avgMiB, unit)}</b> · ${sourceName(runSrc)} → bucket`;
   } else {
     $("r-hero").textContent = fmtCount(copyDone ? avgCrate : commitRate);
     $("r-hero-unit").textContent = copyDone ? "files/s average" : "files/s committed";
@@ -1692,12 +1746,12 @@ const RUN_LABEL = "hf-s3ream-run";
 const ESTIMATE_LABEL = "hf-s3ream-estimate-micro-usd";
 
 // Show a new copy. `estimate`: {usd, usdNum} of the plan, or null.
-function startRunView({ ns, flavor, dst, estimate, startEpoch }) {
+function startRunView({ ns, flavor, src, dst, estimate, startEpoch }) {
   $("run").disabled = true; $("analyze").disabled = true;
   show("live");
   resetLive();
   billingState = "pending"; // until the first read answers
-  runNs = ns; runFlavor = flavor; runDst = dst; runEstimate = estimate;
+  runNs = ns; runFlavor = flavor; runSrc = src; runDst = dst; runEstimate = estimate;
   runStartEpoch = startEpoch;
   setKicker("Copying…");
   scheduleRender();
@@ -1813,17 +1867,24 @@ $("run").onclick = async () => {
   const rangeGib = Math.max(1, parseInt($("rangegib").value, 10) || 25);
   const inflight = Math.min(256, Math.max(1, parseInt($("inflight").value, 10) || 16));
   const timeoutSeconds = toSeconds($("timeout").value);
+  // The plan was checked for this source, mode and keys (see planOutdated),
+  // and they must not change while the account check below runs.
+  const checked = lastPlan;
+  const stale = () => !checked || checked.src !== src || lastPlan !== checked;
+  const refuse = () => { $("form-msg").textContent = INPUTS_CHANGED; $("form-msg").className = "msg err"; };
+  if (stale()) return refuse();
   if (!tokenOutlives(timeoutSeconds, "the copy", SHORTER_TIMEOUT)) return;
   if (!(await accountCanRunJobs())) return;
+  if (stale()) return refuse();
   $("form-msg").textContent = ""; $("form-msg").className = "msg";
-  const secrets = collectSecrets();
+  const secrets = collectSecrets(src);
 
   // The plan's estimate, while the settings launched are that plan and its
   // size is known; none for a plan changed by hand or a listing cut short.
-  const lp = lastPlan && lastPlan.src === src ? lastPlan.plan : null;
+  const lp = checked.plan;
   const estimate = lp && !lp.partial && lp.usd != null && settingsArePlan(lp, flavor, rangeGib, inflight)
     ? { usd: fmtEstimate(lp.usd), usdNum: lp.usd } : null;
-  startRunView({ ns: userNs, flavor, dst, estimate, startEpoch: hubNow() });
+  startRunView({ ns: userNs, flavor, src, dst, estimate, startEpoch: hubNow() });
 
   runLabel = `s3ream-${Date.now().toString(36)}`;
   const extra = [
@@ -1879,7 +1940,7 @@ async function attachRun(ref) {
   const arg = (flag) => { const i = cmd.indexOf(flag); return i >= 0 ? cmd[i + 1] : null; };
   const usd = parseInt((job.labels || {})[ESTIMATE_LABEL], 10) / 1e6;
   startRunView({
-    ns: r.ns, flavor: arg("--copier-flavor") || "", dst: cmd[2] || "",
+    ns: r.ns, flavor: arg("--copier-flavor") || "", src: cmd[1] || "", dst: cmd[2] || "",
     estimate: usd > 0 ? { usd: fmtEstimate(usd), usdNum: usd } : null,
     startEpoch: Date.parse(job.createdAt) || Date.now(),
   });
@@ -1898,7 +1959,7 @@ async function attachRun(ref) {
 }
 
 // The form shows the copy on the page, as after Run: its source, destination
-// and settings. The AWS keys are not in the Job: to run the copy again, enter
+// and settings. The keys are not in the Job: to run the copy again, enter
 // them and Analyze.
 function fillForm(job) {
   const cmd = job.command || [];
@@ -1907,6 +1968,7 @@ function fillForm(job) {
   $("dst").value = cmd[2] || "";
   $("public").checked = cmd.includes("--no-sign-request");
   applySourceMode();
+  applySourceService();
   $("skip-existing").checked = cmd.includes("--skip-existing");
   const flavor = arg("--copier-flavor");
   if (flavor && [...$("flavor").options].some((o) => o.value === flavor)) $("flavor").value = flavor;

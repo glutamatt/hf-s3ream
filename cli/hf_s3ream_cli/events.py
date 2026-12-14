@@ -32,7 +32,7 @@ EVENTS: dict[str, tuple[str, ...]] = {
     "account": ("user", "namespace", "can_pay"),
     "bucket": ("bucket", "exists", "private", "created"),
     "listing": ("listed", "bytes"),
-    "source": ("files", "bytes", "region", "partial"),
+    "source": ("provider", "files", "bytes", "region", "partial"),
     "plan": (
         "copier_flavor", "range_gib", "max_inflight", "timeout_s", "planner_flavor",
         "copiers", "wall_s", "usd", "commit_bound", "estimated", "partial",

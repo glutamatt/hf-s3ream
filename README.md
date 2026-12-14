@@ -1,6 +1,6 @@
 # hf-s3ream
 
-Copy an S3 prefix into a [Hugging Face Bucket](https://huggingface.co/storage), on [HF Jobs](https://huggingface.co/docs/hub/jobs).
+Copy an S3 prefix into a [Hugging Face Bucket](https://huggingface.co/storage), on [HF Jobs](https://huggingface.co/docs/hub/jobs). A Google Cloud Storage prefix (`gs://`) works too: see the [guide](docs/GUIDE.md#a-source-on-google-cloud-storage).
 
 - **Simple.** One command, or one web page. Nothing runs on your machine.
 - **Fast.** Many copier Jobs copy at the same time. Their number follows what the destination can accept.

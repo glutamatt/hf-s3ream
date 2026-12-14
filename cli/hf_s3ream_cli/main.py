@@ -12,10 +12,10 @@ import sys
 from . import IMAGE, binary_options
 from .control import Keys
 from .events import Exit, Fail
-from .flow import RUST_LOG, VERSION, Options, Session
+from .flow import ENDPOINT_ENV, RUST_LOG, VERSION, Options, Session
 
 DESCRIPTION = """\
-Copy an S3 prefix into a Hugging Face Bucket.
+Copy an S3 or a Google Cloud Storage prefix into a Hugging Face Bucket.
 
 The copy runs on HF Jobs, billed to your account. A short dry-run Job reads
 the source and proposes a plan with its cost; once you confirm, one planner
@@ -28,6 +28,10 @@ In a terminal: Ctrl-C asks before it stops the copy (Ctrl-C again within
 --local runs the copy in Docker on this machine instead, for a source that
 HF Jobs cannot reach (a bucket open only to your VPC). Its output and exit
 code are then those of the hf-s3ream binary.
+
+A gs:// source is read with an HMAC key of Cloud Storage, from
+CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID and CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY
+(gcloud's names for the properties storage/gs_xml_*), or from the gcloud config.
 """
 
 AGENTS = """\
@@ -84,7 +88,7 @@ def copy_parser() -> argparse.ArgumentParser:
         epilog=AGENTS,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("source", metavar="SRC", help="s3://bucket/prefix/")
+    p.add_argument("source", metavar="SRC", help="s3://bucket/prefix/ or gs://bucket/prefix/")
     p.add_argument("dest", metavar="DEST", help="hf://buckets/org/name[/path], or org/name")
     p.add_argument("--no-sign-request", action="store_true", help="read a public source anonymously")
     p.add_argument("--skip-existing", action="store_true", help="skip files already at the destination")
@@ -216,6 +220,8 @@ def _main(argv: list[str] | None, api) -> int:
                     timeout_s=args.timeout,
                     extra=tuple(passed),
                     rust_log=os.environ.get("RUST_LOG") or RUST_LOG,
+                    endpoint=(os.environ.get(ENDPOINT_ENV) or "").strip() or None,
+                    allow_http=(os.environ.get("AWS_ALLOW_HTTP") or "").strip() or None,
                 )
             )
     except Fail as e:

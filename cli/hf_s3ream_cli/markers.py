@@ -55,6 +55,10 @@ class Failure:
         elif self.REGION_FALLBACK in line:
             self.region_fallback = True
 
+    def summary(self) -> str | None:
+        """The first line of the error: the binary's own explanation."""
+        return self.lines[0] if self.lines else None
+
     def cause(self) -> str | None:
         """The root cause, short: `NoSuchBucket: The specified bucket does not exist`."""
         if not self.lines:

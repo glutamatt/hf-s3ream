@@ -10,6 +10,15 @@ docker run --rm \
     s3://my-bucket/prefix/ hf://buckets/your-org/your-bucket/path/to/dest
 ```
 
+A Google Cloud Storage source takes an HMAC key (see the [guide](GUIDE.md#a-source-on-google-cloud-storage)):
+
+```bash
+docker run --rm \
+    -e HF_TOKEN -e CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID -e CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY \
+    ghcr.io/glutamatt/hf-s3ream:latest \
+    gs://my-gcs-bucket/prefix/ hf://buckets/your-org/your-bucket/path/to/dest
+```
+
 The path after the bucket name is optional. When you give it, each source object is written below this destination prefix. A plain `your-org/your-bucket` still works, to copy to the root of the bucket. One process copies the whole source prefix. To split a big prefix between several machines or processes, give each one a contiguous slice of keys, with `--start-after K` (exclusive) / `--stop-at K` (inclusive). The planner does exactly this on HF Jobs (see [ARCHITECTURE.md](ARCHITECTURE.md)).
 
 ## Credentials
@@ -18,6 +27,7 @@ The path after the bucket name is optional. When you give it, each source object
 |---------------|------------------------------------------------------------------------|
 | HuggingFace   | `--hf-token` flag → `$HF_TOKEN` env → `~/.cache/huggingface/token`     |
 | AWS           | env vars (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`); on AWS machines, web identity (IRSA), ECS task roles and IMDS instance roles also work |
+| Google Cloud Storage (`gs://`) | an HMAC key: `CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID` / `CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY` → `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` when the access ID starts with `GOOG` |
 
 The Space and `hf s3ream` give both to the Jobs as encrypted secrets. **For a manual run, `~/.aws/credentials` profiles are not enough.** The listing client reads them, but the transfer client (`object_store`) only takes env vars or instance/task roles. So export the credentials as env vars (`aws configure export-credentials --format env`), as in the example above.
 

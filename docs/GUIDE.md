@@ -9,13 +9,14 @@ This guide follows a copy from its start to its end. You can start a copy from a
 - [Stop a copy](#stop-a-copy)
 - [Run a copy again](#run-a-copy-again)
 - [Your AWS credentials](#your-aws-credentials)
+- [A source on Google Cloud Storage](#a-source-on-google-cloud-storage)
 - [Limits](#limits)
 
 ## Before you start
 
 - **A Hugging Face account that can pay for Jobs.** The Jobs are billed to your account (or to an organization, with `--namespace`). Each started minute is billed, at the [published flavor rates](https://huggingface.co/docs/hub/jobs-pricing). Any account with [pre-paid credits](https://huggingface.co/settings/billing) works.
 - **A token.** The CLI uses your `hf auth login` token (or `HF_TOKEN`). The token must be able to write in the namespace of the bucket, and to start Jobs. A fine-grained token needs the Jobs permission. The Space uses the token of your sign-in.
-- **Read access to the source.** AWS credentials that can list and read the prefix: see the [minimal AWS policy](#minimal-aws-policy). A public bucket needs none, for example a bucket of the [AWS Open Data registry](https://registry.opendata.aws/).
+- **Read access to the source.** AWS credentials that can list and read the prefix: see the [minimal AWS policy](#minimal-aws-policy). For Google Cloud Storage, an [HMAC key](#a-source-on-google-cloud-storage). A public bucket needs none, for example a bucket of the [AWS Open Data registry](https://registry.opendata.aws/).
 
 ## A copy from a terminal
 
@@ -55,7 +56,7 @@ All the options, the JSON events and the exit codes: [`cli/README.md`](../cli/RE
 The [Space](https://huggingface.co/spaces/glutamatt/hf-s3ream) starts the same copy from your browser, with the same plan. There is nothing to install, and the whole copy is on a live graph. Open **[huggingface.co/spaces/glutamatt/hf-s3ream](https://huggingface.co/spaces/glutamatt/hf-s3ream)**, then:
 
 1. **Sign in with Hugging Face** (OAuth, in the browser). The Jobs are billed by the minute to *your* account. Any account with [pre-paid credits](https://huggingface.co/settings/billing) works.
-2. Enter the **S3 source prefix**, the **destination bucket**, and **AWS credentials** for the source. For a source that allows anonymous reads (for example, a bucket of the [AWS Open Data registry](https://registry.opendata.aws/)), switch on **Public bucket** instead. Then no credentials are sent, and the Jobs read S3 without a signature (`--no-sign-request`).
+2. Enter the **source** (`s3://` or `gs://`), the **destination bucket**, and the credentials for the source: AWS keys, or the HMAC key of Cloud Storage. For a source that allows anonymous reads (for example, a bucket of the [AWS Open Data registry](https://registry.opendata.aws/)), switch on **Public bucket** instead. Then no credentials are sent, and the Jobs read S3 without a signature (`--no-sign-request`).
 3. **Analyze.** If the destination bucket does not exist, the page creates it as a **private** bucket. You can change its visibility later, in the settings of the bucket. Then a cheap `--dry-run` Job lists the source from the HF side. It checks the S3 access, finds the region, and measures the transfer. It proposes a [plan](#the-plan), with its time and its cost, before you spend anything. A very large source is listed for 2 minutes only. The plan is then made from that part, and its cost is shown as a minimum. The planner lists the whole source itself.
 4. **Run copy.** The page starts **one planner Job** (see [The life of a copy](ARCHITECTURE.md#the-life-of-a-copy)), and then only watches. It shows the progress of all the copiers on one live graph. You can close the tab: the copy goes on until its end. You can still see the Jobs on your [HF Jobs page](https://huggingface.co/jobs). The address of the page now names the copy: `?run=<namespace>/<planner Job id>`, the same reference as `hf s3ream attach`. Open this address again, even after you close the tab: the page reads the logs of the Jobs again, and shows the copy from its start, then live while it runs. This works while HF Jobs keeps the logs, about 30 days.
 
@@ -121,6 +122,41 @@ The copy only reads the source. It needs `s3:ListBucket` on the bucket, limited 
 With this policy, **write the source with a `/` at the end**: `s3://my-bucket/my/prefix/`. Without it, the listing asks for the prefix `my/prefix`. The condition `my/prefix/*` does not allow this prefix, so the copy fails with `AccessDenied` on `s3:ListBucket`.
 
 You need nothing else. The tool still finds the region: S3 sends the region of the bucket, even when it refuses the request. A public source needs no policy at all: switch on **Public bucket** (or pass `--no-sign-request`).
+
+## A source on Google Cloud Storage
+
+Write the source with `gs://`. The tool reads Google Cloud Storage through its [XML API, which works like S3](https://cloud.google.com/storage/docs/interoperability). It sets the endpoint and the region itself: there is no region to give. `hf s3ream` refuses `--aws-region` for a `gs://` source, and the binary ignores it. In the Space, the fields change when the source starts with `gs://`.
+
+### The HMAC key
+
+Cloud Storage signs these requests with an [HMAC key](https://cloud.google.com/storage/docs/authentication/hmackeys). Make one for a service account that can only read the bucket:
+
+```
+gcloud iam service-accounts create hf-s3ream-reader
+gcloud storage buckets add-iam-policy-binding gs://my-gcs-bucket \
+    --member=serviceAccount:hf-s3ream-reader@MY_PROJECT.iam.gserviceaccount.com \
+    --role=roles/storage.objectViewer
+gcloud storage hmac create hf-s3ream-reader@MY_PROJECT.iam.gserviceaccount.com
+```
+
+The last command prints the access ID and the secret. Put them in the variables that gcloud uses for an HMAC key, then start the copy:
+
+```
+export CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID=<access ID>
+export CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY=<secret>
+hf s3ream gs://my-gcs-bucket/my/prefix/ hf://buckets/my-org/my-bucket --dry-run
+```
+
+- `hf s3ream` looks for the key in this order: these two variables; the same values in the gcloud config (the properties `storage/gs_xml_access_key_id` and `storage/gs_xml_secret_access_key`); then `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, only when the access ID starts with `GOOG` (Google's docs use these names for S3 tools). Prefer the variables: gcloud says that the two properties make all `gcloud storage` commands use the XML API.
+- The key goes to the Jobs as encrypted secrets, always under gcloud's names, as AWS keys do. With `--local`, it goes to the container by name.
+- In the Space, enter the access ID and the secret in the two key fields.
+- A public bucket: pass `--no-sign-request` (switch on **Public bucket** in the Space), as for S3. No key is sent.
+
+### Limits of a gs:// source
+
+- An object stored with `Content-Encoding: gzip`: Cloud Storage sends it [decompressed](https://cloud.google.com/storage/docs/transcoding), without its size, and ignores the byte range. The copy of this file fails after its retries, with a message that says why: it is never copied with wrong content. Skip these objects with `--exclude`.
+- Google bills the data that leaves Google Cloud to the owner of the bucket (see [Cloud Storage pricing](https://cloud.google.com/storage/pricing)).
+- Only an HMAC key works. A service account key file (JSON) or the gcloud sign-in (`gcloud auth application-default login`) does not.
 
 ## Limits
 

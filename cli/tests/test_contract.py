@@ -401,6 +401,24 @@ def test_the_jobs_get_the_default_log_filter_or_rust_log(monkeypatch, capsys):
     assert api.jobs[0]["env"] == {"RUST_LOG": "hf_s3ream=info,xet_client=debug"}
 
 
+def test_an_s3_compatible_endpoint_goes_to_the_jobs(monkeypatch, capsys):
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "https://storage.googleapis.com")
+    api = FakeApi([dry_run_log()])
+    assert main(["s3://src/", "alice/dst", "--dry-run"], api=api) == 0
+    assert api.jobs[0]["env"]["AWS_ENDPOINT_URL"] == "https://storage.googleapis.com"
+    assert "AWS_ENDPOINT_URL" not in api.jobs[0]["secrets"]
+
+    monkeypatch.setenv("AWS_ALLOW_HTTP", "true")
+    api = FakeApi([dry_run_log()])
+    assert main(["s3://src/", "alice/dst", "--dry-run"], api=api) == 0
+    assert api.jobs[0]["env"]["AWS_ALLOW_HTTP"] == "true"
+
+    monkeypatch.setenv("AWS_ENDPOINT_URL", " ")
+    api = FakeApi([dry_run_log()])
+    assert main(["s3://src/", "alice/dst", "--dry-run"], api=api) == 0
+    assert "AWS_ENDPOINT_URL" not in api.jobs[0]["env"]
+
+
 def test_progress_tells_running_from_scheduling_copiers():
     from hf_s3ream_cli.flow import Follow
 
