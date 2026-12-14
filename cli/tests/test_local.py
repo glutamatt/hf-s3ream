@@ -179,3 +179,24 @@ def test_a_public_read_says_the_credentials_are_not_used():
     _, d, _, err = run_local(args("--no-sign-request"))
     assert "AWS_PROFILE and AWS_ACCESS_KEY_ID not used" in err
     assert not [a for a in d.exec[1] if a.startswith("AWS_ACCESS")]
+
+
+def test_a_gs_source_forwards_the_hmac_key_and_no_aws_key():
+    env = {**ENV, "AWS_ACCESS_KEY_ID": "GOOG1EAWS", "AWS_SECRET_ACCESS_KEY": "gcs_secret_value"}
+    a = copy_parser().parse_args(["gs://src/p/", "org/dst", "--local"])
+    _, d, _, err = run_local(a, env=env)
+    _, cmd, exec_env = d.exec
+    names = [cmd[i + 1] for i, c in enumerate(cmd) if c == "-e"]
+    # The key found under the AWS names goes to the container under gcloud's names.
+    assert {"CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID", "CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY"} <= set(names)
+    assert not {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"} & set(names)
+    assert exec_env["CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID"] == "GOOG1EAWS"
+    assert "gcs_secret_value" not in " ".join(cmd)  # by name only, never on the command line
+    assert "AWS_ACCESS_KEY_ID" in err  # the note says where the key came from
+
+
+def test_a_gs_source_refuses_aws_region():
+    a = copy_parser().parse_args(["gs://src/p/", "org/dst", "--local"])
+    with pytest.raises(Fail) as e:
+        run_local(a, passed=["--aws-region", "auto"])
+    assert e.value.exit_code == Exit.USAGE

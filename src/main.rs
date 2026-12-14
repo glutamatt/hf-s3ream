@@ -24,6 +24,7 @@ mod jobs_client;
 mod memory;
 mod progress;
 mod reco;
+mod source;
 mod stop;
 mod sync;
 mod verify;
@@ -31,7 +32,9 @@ mod verify;
 #[derive(Parser, Debug)]
 #[command(name = "hf-s3ream", version, about, long_about = None)]
 struct Cli {
-    /// Source S3 URL: s3://bucket/prefix/
+    /// Source: s3://bucket/prefix/, or gs://bucket/prefix/ for Google Cloud
+    /// Storage (read with an HMAC key from CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID
+    /// and CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY).
     source: String,
 
     /// Destination HF bucket or prefix: hf://buckets/org/name[/path] (org/name also accepted)
@@ -45,8 +48,9 @@ struct Cli {
     #[arg(long, env = "HF_TOKEN")]
     hf_token: Option<String>,
 
-    /// AWS region of the SOURCE bucket. If unset, it is auto-detected from the
-    /// bucket: S3 names it in its HeadBucket response (falling back to us-east-1).
+    /// AWS region of the SOURCE bucket (s3:// only). If unset, it is auto-detected
+    /// from the bucket: S3 names it in its HeadBucket response (falling back to
+    /// us-east-1). Not used for a gs:// source.
     #[arg(long, env = "AWS_REGION")]
     aws_region: Option<String>,
 
@@ -274,6 +278,12 @@ async fn main() -> Result<()> {
         std::env::set_var("AWS_SKIP_SIGNATURE", "true");
     }
 
+    // The source URL decides the service (S3 or Google Cloud Storage); a gs://
+    // source without a key fails here, with what to do.
+    let source_url = source::SourceUrl::parse(&cli.source)?;
+    source::check_credentials(&source_url, cli.no_sign_request)?;
+    let provider = source_url.provider;
+
     if cli.plan {
         // Validate the dest parses (copiers re-parse it), then run the planner.
         let _ = parse_dest(&cli.dest)?;
@@ -307,7 +317,8 @@ async fn main() -> Result<()> {
             copier_secrets,
             copier_env,
         })
-        .await;
+        .await
+        .map_err(|e| source::explain(provider, e));
     }
 
     // A copier spawned by a planner stops once the planner's Job has ended
@@ -338,6 +349,7 @@ async fn main() -> Result<()> {
         verify: !cli.no_verify,
         brake,
     });
+    let copy = async { copy.await.map_err(|e| source::explain(provider, e)) };
     let Some((jobs, link)) = watch else {
         return copy.await;
     };
@@ -358,16 +370,18 @@ fn resolve_token(cli_token: Option<String>) -> Result<String> {
         .with_context(|| format!("no --hf-token / HF_TOKEN set and {path} not readable"))
 }
 
-/// Secrets forwarded to every copier: the AWS creds the planner itself received
-/// (SSO temp creds also carry a session token), plus the HF token so the copier
-/// can mint a CAS write token. Sent via the encrypted `secrets` channel — never
-/// on argv.
+/// Secrets forwarded to every copier: the source credentials the planner
+/// itself received (AWS keys — SSO temp creds also carry a session token — or
+/// the HMAC key of a gs:// source), plus the HF token so the copier can mint a
+/// CAS write token. Sent via the encrypted `secrets` channel — never on argv.
 fn copier_secrets(hf_token: &str) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     for k in [
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        source::GCS_HMAC_ID_ENV,
+        source::GCS_HMAC_SECRET_ENV,
     ] {
         if let Ok(v) = std::env::var(k) {
             if !v.is_empty() {
@@ -393,10 +407,10 @@ fn copier_env() -> BTreeMap<String, String> {
         m.insert("AWS_NO_SIGN_REQUEST".to_string(), "1".to_string());
         m.insert("AWS_SKIP_SIGNATURE".to_string(), "true".to_string());
     }
-    // An S3-compatible source (Google Cloud Storage, …): without it the
-    // copiers would read AWS.
-    if let Some(endpoint) = sync::source_endpoint() {
-        m.insert(sync::SOURCE_ENDPOINT_ENV.to_string(), endpoint);
+    // An s3:// source on another S3-compatible service (AWS_ENDPOINT_URL):
+    // without it the copiers would read AWS.
+    if let Some(endpoint) = source::custom_s3_endpoint() {
+        m.insert(source::S3_ENDPOINT_ENV.to_string(), endpoint);
     }
     m
 }

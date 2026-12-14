@@ -23,7 +23,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
-use url::Url;
 
 use crate::bucket_client::{BatchOp, BucketClient};
 use crate::cas_uploader::{CasUploader, CasUploaderFactory};
@@ -31,6 +30,7 @@ use crate::fleet::{Fleet, Stages};
 use crate::jobs_client::{JobInfo, JobSpec, JobStatus, JobsClient};
 use crate::memory::{self, PartPool, PartSlot};
 use crate::progress::{self, InflightFile, Metrics, Phase};
+use crate::source::{self as src, Provider, SourceUrl};
 use crate::stop::{self, PlannerLink};
 use crate::verify::{self, ListedPages, PlannedRange, Source};
 use crate::BucketRef;
@@ -90,8 +90,8 @@ pub async fn run(cfg: Config) -> Result<()> {
     // explicit --aws-region/$AWS_REGION wins, else auto-detect from the bucket
     // (HeadBucket). Using the wrong region makes list/get fail, so this
     // removes the #1 "S3 access failed" footgun for non-us-east-1 buckets.
-    let (bucket_hint, _) = parse_s3_url(&cfg.source_s3_url)?;
-    let region = resolve_region(&bucket_hint, cfg.aws_region.as_deref()).await;
+    let source_url = SourceUrl::parse(&cfg.source_s3_url)?;
+    let region = resolve_region(&source_url, cfg.aws_region.as_deref()).await;
 
     // Fit the copy into this container's memory limit: size the part pool
     // shared by all files, and lower --parallel-files if even that does not
@@ -115,9 +115,9 @@ pub async fn run(cfg: Config) -> Result<()> {
         pool: PartPool::new(sizing.part_pool),
     };
 
-    let (store, bucket_name, prefix) =
-        build_s3_store(&cfg.source_s3_url, &region, parts.concurrency)?;
-    info!(bucket = %bucket_name, prefix = %prefix, region = %region, endpoint = source_endpoint().as_deref().unwrap_or("AWS"), "scanning S3 source (streaming)");
+    let store = build_s3_store(&source_url, &region, parts.concurrency)?;
+    let (bucket_name, prefix) = (source_url.bucket.clone(), source_url.prefix.clone());
+    info!(source = source_url.provider.name(), bucket = %bucket_name, prefix = %prefix, region = %region, endpoint = source_url.provider.endpoint().as_deref().unwrap_or("AWS"), "scanning source (streaming)");
 
     let bucket_http = Arc::new(BucketClient::new(
         cfg.hub_endpoint.clone(),
@@ -133,7 +133,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     // connect timeout then fails list pages. Give connections more headroom +
     // enable SDK retries; we ALSO retry each page ourselves (list_page_with_retry)
     // so a transient list failure never kills the copier.
-    let client = build_list_client(&region).await;
+    let client = build_list_client(&source_url, &region).await;
 
     let started = Instant::now();
     let xor_byte = cfg.xor_byte;
@@ -692,6 +692,9 @@ struct Planner {
     jobs: JobsClient,
     namespace: String,
     region: String,
+    /// S3 or Google Cloud Storage: a gs:// copier finds its own endpoint and
+    /// region, so it gets no `--aws-region`.
+    provider: Provider,
     /// This planner's own Job, handed to every copier so it stops once the
     /// planner has ended (`stop.rs`). None outside HF Jobs.
     link: Option<PlannerLink>,
@@ -857,7 +860,8 @@ impl Planner {
 
     /// POST one copier job. Returns (job_id, initial stage). Does not mutate `c`.
     async fn spawn(&self, c: &Copier) -> Result<(String, String)> {
-        let spec = build_copier_spec(&self.cfg, &self.region, self.link.as_ref(), c);
+        let region = (self.provider == Provider::S3).then_some(self.region.as_str());
+        let spec = build_copier_spec(&self.cfg, region, self.link.as_ref(), c);
         let info = self
             .jobs
             .run_job(&self.namespace, &spec)
@@ -1172,9 +1176,10 @@ impl Planner {
 }
 
 pub async fn plan(cfg: PlanConfig) -> Result<()> {
-    let (bucket_name, prefix) = parse_s3_url(&cfg.source_s3_url)?;
-    let region = resolve_region(&bucket_name, cfg.aws_region.as_deref()).await;
-    let client = build_list_client(&region).await;
+    let source_url = SourceUrl::parse(&cfg.source_s3_url)?;
+    let (bucket_name, prefix) = (source_url.bucket.clone(), source_url.prefix.clone());
+    let region = resolve_region(&source_url, cfg.aws_region.as_deref()).await;
+    let client = build_list_client(&source_url, &region).await;
     let jobs = JobsClient::new(cfg.hub_endpoint.clone(), cfg.hf_token.clone());
     let namespace = match &cfg.jobs_namespace {
         Some(ns) if !ns.trim().is_empty() => ns.trim().to_string(),
@@ -1192,7 +1197,7 @@ pub async fn plan(cfg: PlanConfig) -> Result<()> {
         cfg.live_progress,
     )
     .with_growth(cfg.max_inflight);
-    info!(bucket = %bucket_name, prefix = %prefix, region = %region, endpoint = source_endpoint().as_deref().unwrap_or("AWS"), namespace = %namespace, planner_job = ?link.as_ref().map(|l| &l.job_id), "planning: streaming list → ranges → copiers");
+    info!(source = source_url.provider.name(), bucket = %bucket_name, prefix = %prefix, region = %region, endpoint = source_url.provider.endpoint().as_deref().unwrap_or("AWS"), namespace = %namespace, planner_job = ?link.as_ref().map(|l| &l.job_id), "planning: streaming list → ranges → copiers");
 
     let source = Source {
         url: cfg.source_s3_url.clone(),
@@ -1205,6 +1210,7 @@ pub async fn plan(cfg: PlanConfig) -> Result<()> {
         jobs,
         namespace,
         region,
+        provider: source_url.provider,
         link,
         copiers: Vec::new(),
         range_idx: 0,
@@ -1343,7 +1349,7 @@ const BIG_FILE_S3_PART_CONCURRENCY: usize = 128;
 /// Build the argv + env + secrets + timeout for one copier job.
 fn build_copier_spec(
     cfg: &PlanConfig,
-    region: &str,
+    region: Option<&str>,
     planner: Option<&PlannerLink>,
     c: &Copier,
 ) -> JobSpec {
@@ -1353,8 +1359,6 @@ fn build_copier_spec(
         cfg.dest.clone(),
         "--hub-endpoint".to_string(),
         cfg.hub_endpoint.clone(),
-        "--aws-region".to_string(),
-        region.to_string(),
         "--stop-at".to_string(),
         c.stop_at.clone(),
         "--parallel-files".to_string(),
@@ -1368,6 +1372,10 @@ fn build_copier_spec(
         "--commit-gib".to_string(),
         cfg.commit_gib.to_string(),
     ];
+    if let Some(region) = region {
+        command.push("--aws-region".to_string());
+        command.push(region.to_string());
+    }
     if cfg.xor_byte != 0 {
         command.push("--xor-byte".to_string());
         command.push(format!("0x{:02x}", cfg.xor_byte));
@@ -1435,28 +1443,32 @@ pub(crate) fn no_sign_request() -> bool {
     )
 }
 
-/// The env var that points the source at an S3-compatible service instead of
-/// AWS, for example `https://storage.googleapis.com` (Google Cloud Storage).
-/// Both S3 clients read it themselves: aws-sdk-s3 (listing) and object_store
-/// (`from_env`, transfer). The planner forwards it to its copiers.
-pub(crate) const SOURCE_ENDPOINT_ENV: &str = "AWS_ENDPOINT_URL";
-
-/// The S3-compatible endpoint of the source, if one is set (non-empty).
-pub(crate) fn source_endpoint() -> Option<String> {
-    std::env::var(SOURCE_ENDPOINT_ENV)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
 /// Build the aws-sdk-s3 client used for listing (shared by run + plan): generous
 /// connect timeout + SDK retries so many concurrent listers don't trip on a
 /// transient connect failure.
-async fn build_list_client(region: &str) -> aws_sdk_s3::Client {
+///
+/// A gs:// source: the Cloud Storage endpoint, path-style requests (a bucket
+/// name may hold dots, which no TLS certificate of a virtual host covers), and
+/// the HMAC key, never the AWS credential chain.
+async fn build_list_client(source: &SourceUrl, region: &str) -> aws_sdk_s3::Client {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(aws_sdk_s3::config::Region::new(region.to_string()));
+    let gcs = source.provider == Provider::Gcs;
     if no_sign_request() {
         loader = loader.no_credentials();
+    } else if gcs {
+        if let Some(key) = src::gcs_hmac() {
+            loader = loader.credentials_provider(aws_sdk_s3::config::Credentials::new(
+                key.access_id,
+                key.secret,
+                None,
+                None,
+                "gcs-hmac",
+            ));
+        }
+    }
+    if gcs {
+        loader = loader.endpoint_url(src::GCS_XML_ENDPOINT);
     }
     let sdk = loader
         .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(5))
@@ -1472,7 +1484,10 @@ async fn build_list_client(region: &str) -> aws_sdk_s3::Client {
         )
         .load()
         .await;
-    aws_sdk_s3::Client::new(&sdk)
+    let config = aws_sdk_s3::config::Builder::from(&sdk)
+        .force_path_style(gcs)
+        .build();
+    aws_sdk_s3::Client::from_conf(config)
 }
 
 /// Compile the --exclude globs into a GlobSet (None when empty). Any match
@@ -2239,20 +2254,6 @@ pub struct S3Object {
     pub size: u64,
 }
 
-/// Parse `s3://bucket/prefix` into `(bucket, prefix)`.
-fn parse_s3_url(url: &str) -> Result<(String, String)> {
-    let parsed = Url::parse(url).with_context(|| format!("parse {url}"))?;
-    if parsed.scheme() != "s3" {
-        bail!("source must be s3:// URL, got {url}");
-    }
-    let bucket = parsed
-        .host_str()
-        .with_context(|| format!("S3 URL missing bucket: {url}"))?
-        .to_string();
-    let prefix = parsed.path().trim_start_matches('/').to_string();
-    Ok((bucket, prefix))
-}
-
 /// The region S3-compatible services accept when the user names none: Google
 /// Cloud Storage, Cloudflare R2 and MinIO all take `us-east-1` in the
 /// signature.
@@ -2268,14 +2269,23 @@ fn region_without_probe(explicit: Option<&str>, endpoint: Option<&str>) -> Optio
     endpoint.map(|_| CUSTOM_ENDPOINT_DEFAULT_REGION.to_string())
 }
 
-/// Resolve the region to use: explicit value if given (and non-empty), else
-/// the default region when the source is an S3-compatible endpoint (the AWS
-/// probe would ask AWS about a bucket that is not on AWS), else auto-detect
-/// from the bucket, else fall back to us-east-1.
-async fn resolve_region(bucket: &str, explicit: Option<&str>) -> String {
-    if let Some(r) = region_without_probe(explicit, source_endpoint().as_deref()) {
+/// Resolve the region to use. A gs:// source signs with the Cloud Storage
+/// region, whatever --aws-region / AWS_REGION say. An s3:// source: the
+/// explicit value if given (and non-empty), else the default region when the
+/// source is another S3-compatible endpoint (the AWS probe would ask AWS
+/// about a bucket that is not on AWS), else auto-detect from the bucket, else
+/// fall back to us-east-1.
+async fn resolve_region(source: &SourceUrl, explicit: Option<&str>) -> String {
+    if source.provider == Provider::Gcs {
+        if explicit.is_some_and(|r| !r.trim().is_empty()) {
+            info!("--aws-region / AWS_REGION is not used for a gs:// source");
+        }
+        return src::GCS_SIGNING_REGION.to_string();
+    }
+    if let Some(r) = region_without_probe(explicit, src::custom_s3_endpoint().as_deref()) {
         return r;
     }
+    let bucket = source.bucket.as_str();
     match detect_bucket_region(bucket).await {
         Ok(r) => {
             info!(bucket = %bucket, region = %r, "auto-detected S3 bucket region");
@@ -2459,11 +2469,11 @@ pub(crate) async fn list_page_with_retry(
 }
 
 fn build_s3_store(
-    url: &str,
+    source: &SourceUrl,
     region: &str,
     part_concurrency: usize,
-) -> Result<(Arc<dyn ObjectStore>, String, String)> {
-    let (bucket, prefix) = parse_s3_url(url)?;
+) -> Result<Arc<dyn ObjectStore>> {
+    let bucket = source.bucket.as_str();
 
     // Per-request cap. With multipart reads (part_concurrency > 1) every GET
     // moves at most part_size bytes (~16 MiB), so a request still running after
@@ -2492,15 +2502,34 @@ fn build_s3_store(
         // (AWS_ENDPOINT), such as the local bench (bench/brake_bench.py).
         .with_allow_http(env_flag("AWS_ALLOW_HTTP"));
 
-    let store = AmazonS3Builder::from_env()
-        .with_bucket_name(&bucket)
+    // A gs:// source starts from an empty builder, not from the environment:
+    // no AWS setting (session token, endpoint, credential chain) applies to it.
+    let builder = match source.provider {
+        Provider::S3 => AmazonS3Builder::from_env(),
+        Provider::Gcs => {
+            let mut b = AmazonS3Builder::new().with_endpoint(src::GCS_XML_ENDPOINT);
+            if let Some(key) = src::gcs_hmac() {
+                b = b
+                    .with_access_key_id(key.access_id)
+                    .with_secret_access_key(key.secret);
+            }
+            b
+        }
+    };
+    let store = builder
+        .with_bucket_name(bucket)
         .with_region(region)
         .with_client_options(client_opts)
         .with_skip_signature(no_sign_request())
         .build()
-        .with_context(|| format!("build S3 client for bucket {bucket}"))?;
+        .with_context(|| {
+            format!(
+                "build the {} client for bucket {bucket}",
+                source.provider.name()
+            )
+        })?;
 
-    Ok((Arc::new(store), bucket, prefix))
+    Ok(Arc::new(store))
 }
 
 /// An env var set to true (`1`, `true`, `yes`, any case).

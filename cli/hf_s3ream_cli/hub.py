@@ -118,12 +118,39 @@ def ensure_bucket(api, bucket: str) -> tuple[bool, bool | None]:
         return False, None  # visibility is only shown
 
 
-def ignored_credentials(env=None) -> list[str]:
-    """The AWS credential settings a public read (--no-sign-request) leaves
+# gcloud's env vars for the properties storage/gs_xml_access_key_id and
+# storage/gs_xml_secret_access_key: an HMAC key of Cloud Storage. The binary
+# reads them for a gs:// source (src/source.rs).
+GCS_HMAC_ID = "CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID"
+GCS_HMAC_SECRET = "CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY"  # noqa: S105 (a variable name)
+GCS_HINT = (
+    f"create an HMAC key with `gcloud storage hmac create SERVICE_ACCOUNT_EMAIL`, then set {GCS_HMAC_ID} "
+    f"and {GCS_HMAC_SECRET}; for a public bucket, pass --no-sign-request"
+)
+
+
+def is_gcs(source: str) -> bool:
+    """A Google Cloud Storage source (gs://), read through its S3-compatible API."""
+    return source.startswith("gs://")
+
+
+def check_source(source: str) -> None:
+    if not source.startswith(("s3://", "gs://")):
+        raise Fail(
+            "usage",
+            "the source must be an S3 or a Google Cloud Storage URL",
+            Exit.USAGE,
+            "write it as s3://bucket/prefix/ or gs://bucket/prefix/",
+        )
+
+
+def ignored_credentials(env=None, gcs: bool = False) -> list[str]:
+    """The credential settings a public read (--no-sign-request) leaves
     unused: a sign that the flag was not meant (seen live: AWS_PROFILE
     exported, the flag kept, AccessDenied)."""
     env = os.environ if env is None else env
-    return [k for k in ("AWS_PROFILE", "AWS_ACCESS_KEY_ID") if env.get(k)]
+    names = (GCS_HMAC_ID,) if gcs else ("AWS_PROFILE", "AWS_ACCESS_KEY_ID")
+    return [k for k in names if env.get(k)]
 
 
 def ignored_credentials_message(names: list[str]) -> str:
@@ -165,6 +192,68 @@ def aws_secrets(anonymous: bool, run=subprocess.run, env=None) -> tuple[dict[str
     if c.get("SessionToken"):
         out["AWS_SESSION_TOKEN"] = c["SessionToken"]
     return out, c.get("Expiration")
+
+
+def _hmac_pair(env, id_name: str, secret_name: str) -> tuple[str, str] | None:
+    key, secret = (env.get(id_name) or "").strip(), (env.get(secret_name) or "").strip()
+    return (key, secret) if key and secret else None
+
+
+def _gcloud_hmac(run, env) -> tuple[str, str] | None:
+    """The HMAC key in the gcloud config (`gcloud config set storage/gs_xml_...`)."""
+    try:
+        res = run(
+            ["gcloud", "config", "list", "--format=json"], capture_output=True, text=True, env=dict(env), timeout=30
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        storage = json.loads(res.stdout or "{}").get("storage") or {}
+    except json.JSONDecodeError:
+        return None
+    return _hmac_pair(storage, "gs_xml_access_key_id", "gs_xml_secret_access_key")
+
+
+def gcs_secrets(anonymous: bool, run=subprocess.run, env=None) -> tuple[dict[str, str], str | None]:
+    """(the HMAC key the copy reads a gs:// source with, where it came from when
+    that deserves a note).
+
+    gcloud's own names first: the env vars of the properties
+    storage/gs_xml_access_key_id and storage/gs_xml_secret_access_key, then
+    these properties in the gcloud config. Else the AWS variables, where
+    Google's docs put an HMAC key for S3 tools, but only when the access ID is
+    a Cloud Storage one (GOOG...): AWS keys set in the same shell never go to
+    Google. The Jobs always get the key under gcloud's names.
+    """
+    if anonymous:
+        return {}, None
+    env = os.environ if env is None else env
+    note = None
+    key = _hmac_pair(env, GCS_HMAC_ID, GCS_HMAC_SECRET) or _gcloud_hmac(run, env)
+    if key is None:
+        aws = _hmac_pair(env, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+        if aws and aws[0].startswith("GOOG"):
+            key = aws
+            note = (
+                "the HMAC key comes from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY "
+                f"(gcloud's names: {GCS_HMAC_ID}, {GCS_HMAC_SECRET})"
+            )
+    if key is None:
+        raise Fail("auth", "no HMAC key for the gs:// source", Exit.AUTH, GCS_HINT)
+    return {GCS_HMAC_ID: key[0], GCS_HMAC_SECRET: key[1]}, note
+
+
+def check_region_option(source: str, passed) -> None:
+    """--aws-region means nothing for a gs:// source: refuse it, not ignore it."""
+    if is_gcs(source) and any(a == "--aws-region" or a.startswith("--aws-region=") for a in passed):
+        raise Fail(
+            "usage",
+            "--aws-region is for an s3:// source",
+            Exit.USAGE,
+            "drop --aws-region: a gs:// source has no region",
+        )
 
 
 # ---------- runs ----------

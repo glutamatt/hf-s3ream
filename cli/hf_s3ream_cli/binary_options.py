@@ -30,7 +30,7 @@ class Passed:
 
 PASSED: dict[str, Passed] = {
     "--exclude": Passed("GLOB", True, "skip keys matching GLOB (matched on the full key; repeatable)"),
-    "--aws-region": Passed("REGION", True, "region of the source bucket (default: auto-detected)"),
+    "--aws-region": Passed("REGION", True, "region of an s3:// source bucket (default: auto-detected)"),
     "--no-verify": Passed(None, True, "skip the destination check after the copy"),
     "--limit-gib": Passed("N", True, "stop after N GiB (benchmarks)"),
     "--commit-chunk": Passed("N", True, "files per bucket commit"),

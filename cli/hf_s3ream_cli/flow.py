@@ -124,8 +124,8 @@ class Session:
 
     def copy(self, o: Options) -> int:
         self.ui.emit({"type": "start", "command": "copy", "version": VERSION, "source": o.source, "dest": o.dest})
-        if not o.source.startswith("s3://"):
-            raise Fail("usage", "the source must be an S3 URL", Exit.USAGE, "write it as s3://bucket/prefix/")
+        hub.check_source(o.source)
+        hub.check_region_option(o.source, o.extra)
         hub.split_dest(o.dest, "-")  # the form, before any network call
         label = hub.check_label(o.label) if o.label else hub.new_label()
         if o.max_cost is not None and o.resizes():
@@ -141,14 +141,23 @@ class Session:
         ns = self.whoami(o.namespace)
         if o.label:
             self.check_label_free(label, ns)
-        if o.anonymous and (unused := hub.ignored_credentials()):
+        gcs = hub.is_gcs(o.source)
+        if o.anonymous and (unused := hub.ignored_credentials(gcs=gcs)):
             self.ui.emit({"type": "warning", "message": hub.ignored_credentials_message(unused)})
-        aws, expires = hub.aws_secrets(o.anonymous)
-        if expires:
-            self.ui.emit(
-                {"type": "warning", "message": f"the AWS credentials expire at {expires}: the copy must end before"}
-            )
-        secrets = {"HF_TOKEN": token, **aws}
+        if gcs:
+            creds, note = hub.gcs_secrets(o.anonymous)
+            if note:
+                self.ui.emit({"type": "warning", "message": note})
+        else:
+            creds, expires = hub.aws_secrets(o.anonymous)
+            if expires:
+                self.ui.emit(
+                    {
+                        "type": "warning",
+                        "message": f"the AWS credentials expire at {expires}: the copy must end before",
+                    }
+                )
+        secrets = {"HF_TOKEN": token, **creds}
         # A bare bucket name is a bucket of `ns`: the Jobs get the full form.
         o = replace(o, dest=hub.full_dest(o.dest, ns))
         bucket = "/".join(hub.split_dest(o.dest, ns))
@@ -219,7 +228,8 @@ class Session:
         if o.anonymous:
             command.append("--no-sign-request")
         env = {"RUST_LOG": o.rust_log}
-        if o.endpoint:
+        # A gs:// source has its own endpoint (the binary sets it).
+        if o.endpoint and not hub.is_gcs(o.source):
             env[ENDPOINT_ENV] = o.endpoint
         return self.api.run_job(
             image=o.image,
@@ -329,7 +339,11 @@ class Session:
             else:
                 cause = failure.cause()
                 hint = "check the AWS credentials and the region; a bucket open only to a VPC needs --local"
-                if cause and cause.startswith("NoSuchBucket"):
+                if hub.is_gcs(o.source):
+                    # The binary says it in Cloud Storage terms: its first line.
+                    explained = failure.summary()
+                    hint = explained if explained and explained != cause else "check the HMAC key"
+                elif cause and cause.startswith("NoSuchBucket"):
                     # The region probe fails too on a missing bucket: the name is the problem.
                     hint = "check the bucket name in SRC"
                 elif cause and cause.startswith("AccessDenied") and o.anonymous:
@@ -354,6 +368,7 @@ class Session:
             self.ui.emit(
                 {
                     "type": "source",
+                    "provider": "gcs" if hub.is_gcs(o.source) else "s3",
                     "files": stats["count"],
                     "bytes": stats["total_bytes"],
                     "region": stats.get("region"),
