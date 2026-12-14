@@ -131,7 +131,7 @@ pub(crate) fn check_credentials(source: &SourceUrl, anonymous: bool) -> Result<(
 /// What a person can do about an error from a gs:// source, when its cause
 /// is known: the AWS-style error codes and object_store messages do not say
 /// it in Cloud Storage terms.
-fn gcs_hint(error_text: &str) -> Option<&'static str> {
+fn gcs_hint(error_text: &str, anonymous: bool) -> Option<&'static str> {
     if error_text.contains("Content-Length Header missing") {
         Some(
             "an object is stored with Content-Encoding: gzip: Cloud Storage serves it \
@@ -147,11 +147,15 @@ fn gcs_hint(error_text: &str) -> Option<&'static str> {
             "Cloud Storage refused the HMAC key: check the access ID and the secret \
              (a new key can take up to a minute to work)",
         )
+    } else if error_text.contains("AccessDenied") && anonymous {
+        Some(
+            "Cloud Storage refused an anonymous read: this bucket is not public; read it \
+             with an HMAC key instead of --no-sign-request",
+        )
     } else if error_text.contains("AccessDenied") {
         Some(
             "Cloud Storage refused the read: the service account of the HMAC key needs \
-             the role Storage Object Viewer on the bucket (with --no-sign-request, the \
-             bucket must be public)",
+             the role Storage Object Viewer on the bucket",
         )
     } else {
         None
@@ -159,11 +163,12 @@ fn gcs_hint(error_text: &str) -> Option<&'static str> {
 }
 
 /// Puts the hint for a gs:// error in front of the error, when there is one.
-pub(crate) fn explain(provider: Provider, error: anyhow::Error) -> anyhow::Error {
+/// `anonymous`: the source was read with --no-sign-request.
+pub(crate) fn explain(provider: Provider, anonymous: bool, error: anyhow::Error) -> anyhow::Error {
     if provider != Provider::Gcs {
         return error;
     }
-    match gcs_hint(&format!("{error:#}")) {
+    match gcs_hint(&format!("{error:#}"), anonymous) {
         Some(hint) => error.context(hint),
         None => error,
     }
@@ -249,21 +254,25 @@ mod tests {
     #[test]
     fn gcs_errors_get_a_hint_in_gcs_terms() {
         let gzip = "upload gz/a.gz: read S3 chunk: Generic S3 error: Content-Length Header missing from response";
-        assert!(gcs_hint(gzip).unwrap().contains("Content-Encoding: gzip"));
-        assert!(gcs_hint("Error { code: \"AccessDenied\" }")
+        assert!(gcs_hint(gzip, false)
+            .unwrap()
+            .contains("Content-Encoding: gzip"));
+        let denied = "Error { code: \"AccessDenied\" }";
+        assert!(gcs_hint(denied, false)
             .unwrap()
             .contains("Storage Object Viewer"));
-        assert!(gcs_hint("unhandled error (SignatureDoesNotMatch)")
+        assert!(gcs_hint(denied, true).unwrap().contains("not public"));
+        assert!(gcs_hint("unhandled error (SignatureDoesNotMatch)", false)
             .unwrap()
             .contains("HMAC key"));
-        assert!(gcs_hint("code: \"NoSuchBucket\"")
+        assert!(gcs_hint("code: \"NoSuchBucket\"", false)
             .unwrap()
             .contains("does not exist"));
-        assert_eq!(gcs_hint("connection reset"), None);
+        assert_eq!(gcs_hint("connection reset", false), None);
         // An S3 error is left as it is.
-        let e = explain(Provider::S3, anyhow::anyhow!("AccessDenied"));
+        let e = explain(Provider::S3, false, anyhow::anyhow!("AccessDenied"));
         assert_eq!(format!("{e:#}"), "AccessDenied");
-        let e = explain(Provider::Gcs, anyhow::anyhow!("AccessDenied"));
+        let e = explain(Provider::Gcs, false, anyhow::anyhow!("AccessDenied"));
         assert!(format!("{e}").contains("Storage Object Viewer"));
     }
 }

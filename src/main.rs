@@ -283,6 +283,7 @@ async fn main() -> Result<()> {
     let source_url = source::SourceUrl::parse(&cli.source)?;
     source::check_credentials(&source_url, cli.no_sign_request)?;
     let provider = source_url.provider;
+    let anonymous = cli.no_sign_request;
 
     if cli.plan {
         // Validate the dest parses (copiers re-parse it), then run the planner.
@@ -318,7 +319,7 @@ async fn main() -> Result<()> {
             copier_env,
         })
         .await
-        .map_err(|e| source::explain(provider, e));
+        .map_err(|e| source::explain(provider, anonymous, e));
     }
 
     // A copier spawned by a planner stops once the planner's Job has ended
@@ -349,7 +350,10 @@ async fn main() -> Result<()> {
         verify: !cli.no_verify,
         brake,
     });
-    let copy = async { copy.await.map_err(|e| source::explain(provider, e)) };
+    let copy = async {
+        copy.await
+            .map_err(|e| source::explain(provider, anonymous, e))
+    };
     let Some((jobs, link)) = watch else {
         return copy.await;
     };
