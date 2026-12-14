@@ -125,7 +125,7 @@ You need nothing else. The tool still finds the region: S3 sends the region of t
 
 ## A source on Google Cloud Storage
 
-Write the source with `gs://`. The tool reads Google Cloud Storage through its [XML API, which works like S3](https://cloud.google.com/storage/docs/interoperability). It sets the endpoint and the region itself: there is no region to give, and `--aws-region` is refused for a `gs://` source. In the Space, the fields change when the source starts with `gs://`.
+Write the source with `gs://`. The tool reads Google Cloud Storage through its [XML API, which works like S3](https://cloud.google.com/storage/docs/interoperability). It sets the endpoint and the region itself: there is no region to give. `hf s3ream` refuses `--aws-region` for a `gs://` source, and the binary ignores it. In the Space, the fields change when the source starts with `gs://`.
 
 ### The HMAC key
 

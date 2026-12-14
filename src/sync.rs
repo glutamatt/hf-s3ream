@@ -1449,7 +1449,8 @@ pub(crate) fn no_sign_request() -> bool {
 ///
 /// A gs:// source: the Cloud Storage endpoint, path-style requests (a bucket
 /// name may hold dots, which no TLS certificate of a virtual host covers), and
-/// the HMAC key, never the AWS credential chain.
+/// the HMAC key, never the AWS credential chain. An s3:// source on another
+/// S3-compatible service (AWS_ENDPOINT_URL): path-style requests too.
 async fn build_list_client(source: &SourceUrl, region: &str) -> aws_sdk_s3::Client {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(aws_sdk_s3::config::Region::new(region.to_string()));
@@ -1484,8 +1485,10 @@ async fn build_list_client(source: &SourceUrl, region: &str) -> aws_sdk_s3::Clie
         )
         .load()
         .await;
+    // Path style for any endpoint that is not AWS, as object_store does: a
+    // service such as MinIO answers no virtual host per bucket.
     let config = aws_sdk_s3::config::Builder::from(&sdk)
-        .force_path_style(gcs)
+        .force_path_style(gcs || src::custom_s3_endpoint().is_some())
         .build();
     aws_sdk_s3::Client::from_conf(config)
 }

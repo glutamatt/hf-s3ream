@@ -121,3 +121,17 @@ def test_a_gcs_failure_shows_the_binary_explanation(monkeypatch):
     err = evs[-1]
     assert code == Exit.SOURCE and err["message"].endswith("AccessDenied: Access denied.")
     assert err["hint"].startswith("Cloud Storage refused the read")
+
+
+def test_a_gcs_failure_without_an_explanation_gets_a_generic_hint(monkeypatch):
+    log = [
+        "Error: list page after 'ABI/2023/001'",
+        "",
+        "Caused by:",
+        "    0: dispatch failure",
+        "    1: connection reset by peer",
+    ]
+    code, evs = copy_gs(FakeApi([log]), monkeypatch, dry_run=True)
+    assert code == Exit.SOURCE and evs[-1]["hint"].startswith("check the HMAC key")
+    code, evs = copy_gs(FakeApi([log]), monkeypatch, dry_run=True, anonymous=True)
+    assert evs[-1]["hint"].startswith("the bucket must allow anonymous reads")

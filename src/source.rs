@@ -104,7 +104,7 @@ pub(crate) fn gcs_hmac() -> Option<Hmac> {
 /// gcloud's variables first. Else the AWS variables, where Google's own docs
 /// put an HMAC key for S3 tools, but only when the access ID is a Cloud
 /// Storage one (`GOOG…`): AWS keys set in the same shell never go to Google.
-fn gcs_hmac_from(get: impl Fn(&str) -> Option<String>) -> Option<Hmac> {
+pub(crate) fn gcs_hmac_from(get: impl Fn(&str) -> Option<String>) -> Option<Hmac> {
     let pair = |id: &str, secret: &str| {
         let access_id = get(id)?.trim().to_string();
         let secret = get(secret)?.trim().to_string();
@@ -130,16 +130,17 @@ pub(crate) fn check_credentials(source: &SourceUrl, anonymous: bool) -> Result<(
 
 /// What a person can do about an error from a gs:// source, when its cause
 /// is known: the AWS-style error codes and object_store messages do not say
-/// it in Cloud Storage terms.
+/// it in Cloud Storage terms. Every hint starts with "Cloud Storage ": the CLI
+/// and the Space show the first error line as the hint only then.
 fn gcs_hint(error_text: &str, anonymous: bool) -> Option<&'static str> {
     if error_text.contains("Content-Length Header missing") {
         Some(
-            "an object is stored with Content-Encoding: gzip: Cloud Storage serves it \
+            "Cloud Storage serves an object stored with Content-Encoding: gzip \
              decompressed, without its size, so it cannot be copied as it is stored; \
              skip it with --exclude",
         )
     } else if error_text.contains("NoSuchBucket") {
-        Some("this Cloud Storage bucket does not exist: check the name in gs://BUCKET/")
+        Some("Cloud Storage has no such bucket: check the name in gs://BUCKET/")
     } else if error_text.contains("SignatureDoesNotMatch")
         || error_text.contains("InvalidAccessKeyId")
     {
@@ -267,7 +268,19 @@ mod tests {
             .contains("HMAC key"));
         assert!(gcs_hint("code: \"NoSuchBucket\"", false)
             .unwrap()
-            .contains("does not exist"));
+            .contains("no such bucket"));
+        // Every hint starts the same way: the CLI and the Space rely on it.
+        for (text, anonymous) in [
+            (gzip, false),
+            (denied, false),
+            (denied, true),
+            ("NoSuchBucket", false),
+            ("SignatureDoesNotMatch", false),
+        ] {
+            assert!(gcs_hint(text, anonymous)
+                .unwrap()
+                .starts_with("Cloud Storage "));
+        }
         assert_eq!(gcs_hint("connection reset", false), None);
         // An S3 error is left as it is.
         let e = explain(Provider::S3, false, anyhow::anyhow!("AccessDenied"));

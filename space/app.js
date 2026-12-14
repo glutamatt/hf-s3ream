@@ -273,6 +273,14 @@ function applySourceService() { $("form").classList.toggle("gcs", gcsSource()); 
 $("src").addEventListener("input", applySourceService);
 applySourceService();
 
+// A plan is for the source, the access mode and the keys it was checked with.
+// Change any of them and Run waits for a new Analyze: a Run must never send
+// the keys of one service to the other (s3:// analyzed, then gs:// typed).
+function planOutdated() { lastPlan = null; $("run").disabled = true; }
+for (const id of ["src", "public", "ak", "sk", "st"]) {
+  $(id).addEventListener(id === "public" ? "change" : "input", planOutdated);
+}
+
 // Launch one Job via @huggingface/hub. `extra` = extra hf-s3ream args.
 // Returns {id, createdAt}: the Job id, and its creation in ms (null if unknown).
 async function runJob({ src, dst, extra = [], flavor, timeoutSeconds, secrets, labels, dryRun = false }) {
@@ -476,9 +484,10 @@ function noSuchBucket(lines) { return !!lines && lines.some((l) => l.startsWith(
 // the fix is the "AWS region" field under Advanced, so name it instead of
 // sending people back to their keys.
 // A gs:// source: the binary says why in Cloud Storage terms, in the first
-// line of its error (src/source.rs); else the key is the usual suspect.
+// line of its error, which then starts with "Cloud Storage " (src/source.rs);
+// else the key is the usual suspect.
 function gcsFailureHint(lines, anon) {
-  if (lines && lines.length > 1) return lines[0].replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+  if (lines && lines.length > 1 && lines[0].startsWith("Cloud Storage ")) return lines[0].replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
   return anon ? "the bucket must allow anonymous reads" : "check the HMAC key";
 }
 
@@ -1843,6 +1852,12 @@ $("run").onclick = async () => {
   const rangeGib = Math.max(1, parseInt($("rangegib").value, 10) || 25);
   const inflight = Math.min(256, Math.max(1, parseInt($("inflight").value, 10) || 16));
   const timeoutSeconds = toSeconds($("timeout").value);
+  // The plan was checked for this source, mode and keys (see planOutdated).
+  if (!lastPlan || lastPlan.src !== src) {
+    $("form-msg").textContent = "the source changed since the last Analyze — run Analyze again";
+    $("form-msg").className = "msg err";
+    return;
+  }
   if (!tokenOutlives(timeoutSeconds, "the copy", SHORTER_TIMEOUT)) return;
   if (!(await accountCanRunJobs())) return;
   $("form-msg").textContent = ""; $("form-msg").className = "msg";
@@ -1850,7 +1865,7 @@ $("run").onclick = async () => {
 
   // The plan's estimate, while the settings launched are that plan and its
   // size is known; none for a plan changed by hand or a listing cut short.
-  const lp = lastPlan && lastPlan.src === src ? lastPlan.plan : null;
+  const lp = lastPlan.plan;
   const estimate = lp && !lp.partial && lp.usd != null && settingsArePlan(lp, flavor, rangeGib, inflight)
     ? { usd: fmtEstimate(lp.usd), usdNum: lp.usd } : null;
   startRunView({ ns: userNs, flavor, src, dst, estimate, startEpoch: hubNow() });

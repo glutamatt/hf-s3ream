@@ -408,6 +408,11 @@ def test_an_s3_compatible_endpoint_goes_to_the_jobs(monkeypatch, capsys):
     assert api.jobs[0]["env"]["AWS_ENDPOINT_URL"] == "https://storage.googleapis.com"
     assert "AWS_ENDPOINT_URL" not in api.jobs[0]["secrets"]
 
+    monkeypatch.setenv("AWS_ALLOW_HTTP", "true")
+    api = FakeApi([dry_run_log()])
+    assert main(["s3://src/", "alice/dst", "--dry-run"], api=api) == 0
+    assert api.jobs[0]["env"]["AWS_ALLOW_HTTP"] == "true"
+
     monkeypatch.setenv("AWS_ENDPOINT_URL", " ")
     api = FakeApi([dry_run_log()])
     assert main(["s3://src/", "alice/dst", "--dry-run"], api=api) == 0

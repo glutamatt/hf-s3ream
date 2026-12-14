@@ -52,8 +52,9 @@ A `gs://` source (Google Cloud Storage) is read with an HMAC key: from
 gcloud config, else from the AWS variables when the access ID starts with
 `GOOG`. See [the guide](../docs/GUIDE.md#a-source-on-google-cloud-storage).
 
-An `s3://` source on another S3-compatible service: set `AWS_ENDPOINT_URL`.
-It goes to the Jobs too.
+An `s3://` source on another S3-compatible service: set `AWS_ENDPOINT_URL`
+(and `AWS_ALLOW_HTTP=true` for a plain-HTTP endpoint). Both go to the Jobs
+too, and the requests are path-style.
 
 Your Hugging Face token comes from `hf auth login` (or `HF_TOKEN`). It must
 be able to write in the namespace of the bucket, and to start Jobs.

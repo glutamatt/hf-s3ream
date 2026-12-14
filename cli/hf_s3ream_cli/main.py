@@ -221,6 +221,7 @@ def _main(argv: list[str] | None, api) -> int:
                     extra=tuple(passed),
                     rust_log=os.environ.get("RUST_LOG") or RUST_LOG,
                     endpoint=(os.environ.get(ENDPOINT_ENV) or "").strip() or None,
+                    allow_http=(os.environ.get("AWS_ALLOW_HTTP") or "").strip() or None,
                 )
             )
     except Fail as e:

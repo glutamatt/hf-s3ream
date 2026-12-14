@@ -288,8 +288,8 @@ async fn main() -> Result<()> {
     if cli.plan {
         // Validate the dest parses (copiers re-parse it), then run the planner.
         let _ = parse_dest(&cli.dest)?;
-        let copier_secrets = copier_secrets(&token);
-        let copier_env = copier_env();
+        let copier_secrets = copier_secrets(&token, provider, anonymous);
+        let copier_env = copier_env(provider);
         return sync::plan(sync::PlanConfig {
             source_s3_url: cli.source,
             dest: cli.dest,
@@ -374,32 +374,56 @@ fn resolve_token(cli_token: Option<String>) -> Result<String> {
         .with_context(|| format!("no --hf-token / HF_TOKEN set and {path} not readable"))
 }
 
-/// Secrets forwarded to every copier: the source credentials the planner
-/// itself received (AWS keys — SSO temp creds also carry a session token — or
-/// the HMAC key of a gs:// source), plus the HF token so the copier can mint a
-/// CAS write token. Sent via the encrypted `secrets` channel — never on argv.
-fn copier_secrets(hf_token: &str) -> BTreeMap<String, String> {
+/// Secrets forwarded to every copier: the HF token, so the copier can mint a
+/// CAS write token, and the source credentials the planner itself signs with —
+/// only those: AWS keys for an s3:// source (SSO temp creds also carry a
+/// session token), the HMAC key for a gs:// source (always under gcloud's
+/// names, wherever the planner found it), none for an anonymous read. Sent via
+/// the encrypted `secrets` channel — never on argv.
+fn copier_secrets(
+    hf_token: &str,
+    provider: source::Provider,
+    anonymous: bool,
+) -> BTreeMap<String, String> {
+    copier_secrets_from(hf_token, provider, anonymous, |k| std::env::var(k).ok())
+}
+
+fn copier_secrets_from(
+    hf_token: &str,
+    provider: source::Provider,
+    anonymous: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
-    for k in [
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        source::GCS_HMAC_ID_ENV,
-        source::GCS_HMAC_SECRET_ENV,
-    ] {
-        if let Ok(v) = std::env::var(k) {
-            if !v.is_empty() {
-                m.insert(k.to_string(), v);
+    m.insert("HF_TOKEN".to_string(), hf_token.to_string());
+    if anonymous {
+        return m;
+    }
+    match provider {
+        source::Provider::S3 => {
+            for k in [
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+            ] {
+                if let Some(v) = get(k).filter(|v| !v.is_empty()) {
+                    m.insert(k.to_string(), v);
+                }
+            }
+        }
+        source::Provider::Gcs => {
+            if let Some(key) = source::gcs_hmac_from(get) {
+                m.insert(source::GCS_HMAC_ID_ENV.to_string(), key.access_id);
+                m.insert(source::GCS_HMAC_SECRET_ENV.to_string(), key.secret);
             }
         }
     }
-    m.insert("HF_TOKEN".to_string(), hf_token.to_string());
     m
 }
 
 /// Non-secret env forwarded to every copier. Forward RUST_LOG if set, else the
 /// same quiet default this binary uses so copier logs aren't a xet firehose.
-fn copier_env() -> BTreeMap<String, String> {
+fn copier_env(provider: source::Provider) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     let rust_log = std::env::var("RUST_LOG")
         .unwrap_or_else(|_| "hf_s3ream=info,xet_data=warn,xet_client=warn".to_string());
@@ -412,9 +436,15 @@ fn copier_env() -> BTreeMap<String, String> {
         m.insert("AWS_SKIP_SIGNATURE".to_string(), "true".to_string());
     }
     // An s3:// source on another S3-compatible service (AWS_ENDPOINT_URL):
-    // without it the copiers would read AWS.
-    if let Some(endpoint) = source::custom_s3_endpoint() {
-        m.insert(source::S3_ENDPOINT_ENV.to_string(), endpoint);
+    // without it the copiers would read AWS. AWS_ALLOW_HTTP goes with it, for
+    // an endpoint on plain HTTP. A gs:// source has its own endpoint.
+    if provider == source::Provider::S3 {
+        if let Some(endpoint) = source::custom_s3_endpoint() {
+            m.insert(source::S3_ENDPOINT_ENV.to_string(), endpoint);
+            if let Ok(v) = std::env::var("AWS_ALLOW_HTTP") {
+                m.insert("AWS_ALLOW_HTTP".to_string(), v);
+            }
+        }
     }
     m
 }
@@ -482,6 +512,52 @@ fn parse_u8_hex_or_dec(s: &str) -> std::result::Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copiers_get_only_the_credentials_of_the_source() {
+        let env = |k: &str| {
+            let v = match k {
+                "AWS_ACCESS_KEY_ID" => "AKIAEXAMPLE",
+                "AWS_SECRET_ACCESS_KEY" => "aws-secret",
+                "AWS_SESSION_TOKEN" => "aws-session",
+                source::GCS_HMAC_ID_ENV => "GOOG1EKEY",
+                source::GCS_HMAC_SECRET_ENV => "gcs-secret",
+                _ => return None,
+            };
+            Some(v.to_string())
+        };
+        let names = |m: BTreeMap<String, String>| m.into_keys().collect::<Vec<_>>();
+        assert_eq!(
+            names(copier_secrets_from("hf", source::Provider::S3, false, env)),
+            [
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "HF_TOKEN"
+            ]
+        );
+        assert_eq!(
+            names(copier_secrets_from("hf", source::Provider::Gcs, false, env)),
+            [
+                source::GCS_HMAC_ID_ENV,
+                source::GCS_HMAC_SECRET_ENV,
+                "HF_TOKEN"
+            ]
+        );
+        assert_eq!(
+            names(copier_secrets_from("hf", source::Provider::Gcs, true, env)),
+            ["HF_TOKEN"]
+        );
+        // An HMAC key found under the AWS names reaches the copiers under gcloud's.
+        let aws_names = |k: &str| match k {
+            "AWS_ACCESS_KEY_ID" => Some("GOOG1EKEY".to_string()),
+            "AWS_SECRET_ACCESS_KEY" => Some("gcs-secret".to_string()),
+            _ => None,
+        };
+        let m = copier_secrets_from("hf", source::Provider::Gcs, false, aws_names);
+        assert_eq!(m[source::GCS_HMAC_ID_ENV], "GOOG1EKEY");
+        assert!(!m.contains_key("AWS_ACCESS_KEY_ID"));
+    }
 
     #[test]
     fn parses_legacy_bucket_id() {

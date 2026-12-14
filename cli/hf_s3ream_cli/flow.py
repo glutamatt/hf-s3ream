@@ -60,6 +60,8 @@ class Options:
     # An S3-compatible source (AWS_ENDPOINT_URL, e.g. Google Cloud Storage): the
     # dry-run and the planner read it, and the planner passes it on to its copiers.
     endpoint: str | None = None
+    # AWS_ALLOW_HTTP, for an endpoint on plain HTTP: it goes with the endpoint.
+    allow_http: str | None = None
 
     def overrides(self) -> dict:
         o = {
@@ -231,6 +233,8 @@ class Session:
         # A gs:// source has its own endpoint (the binary sets it).
         if o.endpoint and not hub.is_gcs(o.source):
             env[ENDPOINT_ENV] = o.endpoint
+            if o.allow_http:
+                env["AWS_ALLOW_HTTP"] = o.allow_http
         return self.api.run_job(
             image=o.image,
             command=command,
@@ -340,9 +344,14 @@ class Session:
                 cause = failure.cause()
                 hint = "check the AWS credentials and the region; a bucket open only to a VPC needs --local"
                 if hub.is_gcs(o.source):
-                    # The binary says it in Cloud Storage terms: its first line.
+                    # The binary says why in Cloud Storage terms, in the first
+                    # line of its error, which then starts with "Cloud Storage "
+                    # (src/source.rs). Any other first line is no advice.
                     explained = failure.summary()
-                    hint = explained if explained and explained != cause else "check the HMAC key"
+                    if explained and explained.startswith("Cloud Storage "):
+                        hint = explained
+                    else:
+                        hint = "the bucket must allow anonymous reads" if o.anonymous else "check the HMAC key"
                 elif cause and cause.startswith("NoSuchBucket"):
                     # The region probe fails too on a missing bucket: the name is the problem.
                     hint = "check the bucket name in SRC"
