@@ -276,7 +276,11 @@ applySourceService();
 // A plan is for the source, the access mode and the keys it was checked with.
 // Change any of them and Run waits for a new Analyze: a Run must never send
 // the keys of one service to the other (s3:// analyzed, then gs:// typed).
-function planOutdated() { lastPlan = null; $("run").disabled = true; }
+// `planInputs` counts the changes: an Analyze or a Run that started before
+// one ends without using its result.
+let planInputs = 0;
+const INPUTS_CHANGED = "the source, the access mode or the keys changed meanwhile — run Analyze again";
+function planOutdated() { planInputs++; lastPlan = null; $("run").disabled = true; }
 for (const id of ["src", "public", "ak", "sk", "st"]) {
   $(id).addEventListener(id === "public" ? "change" : "input", planOutdated);
 }
@@ -311,12 +315,13 @@ async function runJob({ src, dst, extra = [], flavor, timeoutSeconds, secrets, l
 }
 
 // Job secrets: the HF token always; the source credentials only when the
-// source is read with them — a public source sends none. A gs:// source sends
-// its HMAC key under gcloud's names, the ones the binary reads.
-function collectSecrets() {
+// source is read with them — a public source sends none. A gs:// source (the
+// `src` the Job reads) sends its HMAC key under gcloud's names, the ones the
+// binary reads.
+function collectSecrets(src) {
   const s = { HF_TOKEN: token };
   if (publicSource()) return s;
-  if (gcsSource()) {
+  if (isGcs(src)) {
     s[GCS_HMAC_ID] = $("ak").value.trim();
     s[GCS_HMAC_SECRET] = $("sk").value.trim();
     return s;
@@ -502,6 +507,7 @@ function s3FailureHint(anon, regionFallback) {
 }
 
 $("analyze").onclick = async () => {
+  const gen = planInputs;
   const src = $("src").value.trim();
   const dst = $("dst").value.trim();
   $("form-msg").textContent = "";
@@ -536,10 +542,14 @@ $("analyze").onclick = async () => {
   // describe the run that happened, not the switch as it is now. Read in the
   // same synchronous step as collectSecrets() and runJob() just below.
   const anon = publicSource();
+  if (gen !== planInputs) {
+    lines.job = checkLine("err", INPUTS_CHANGED); render();
+    $("analyze").disabled = false; return;
+  }
   try {
     const { id } = await runJob({
       src, dst, extra: ["--dry-run-max-secs", String(DRY_RUN_LIST_S)], flavor: "cpu-basic",
-      timeoutSeconds: DRY_RUN_TIMEOUT_S, secrets: collectSecrets(), dryRun: true,
+      timeoutSeconds: DRY_RUN_TIMEOUT_S, secrets: collectSecrets(src), dryRun: true,
     });
     lines.job = checkLine("run", `dry-run job <code>${id}</code> starting…`); render();
     const follow_ = new AbortController();
@@ -589,6 +599,11 @@ $("analyze").onclick = async () => {
       ? `the image ${IMAGE} prints no plan (DRYRUN_PLAN): it is older than this page`
       : `dry-run returned no stats — ${sourceName(src)} access failed${failureCause(errLines)} (${isGcs(src) ? gcsFailureHint(errLines, anon) : noSuchBucket(errLines) ? "check the bucket name" : s3FailureHint(anon, regionFallback)}).`);
     render();
+    $("analyze").disabled = false; return;
+  }
+  // The form changed during the dry-run: its result is not for these inputs.
+  if (gen !== planInputs) {
+    lines.job = checkLine("err", INPUTS_CHANGED); render();
     $("analyze").disabled = false; return;
   }
   lines.job = plan.partial
@@ -1852,20 +1867,21 @@ $("run").onclick = async () => {
   const rangeGib = Math.max(1, parseInt($("rangegib").value, 10) || 25);
   const inflight = Math.min(256, Math.max(1, parseInt($("inflight").value, 10) || 16));
   const timeoutSeconds = toSeconds($("timeout").value);
-  // The plan was checked for this source, mode and keys (see planOutdated).
-  if (!lastPlan || lastPlan.src !== src) {
-    $("form-msg").textContent = "the source changed since the last Analyze — run Analyze again";
-    $("form-msg").className = "msg err";
-    return;
-  }
+  // The plan was checked for this source, mode and keys (see planOutdated),
+  // and they must not change while the account check below runs.
+  const checked = lastPlan;
+  const stale = () => !checked || checked.src !== src || lastPlan !== checked;
+  const refuse = () => { $("form-msg").textContent = INPUTS_CHANGED; $("form-msg").className = "msg err"; };
+  if (stale()) return refuse();
   if (!tokenOutlives(timeoutSeconds, "the copy", SHORTER_TIMEOUT)) return;
   if (!(await accountCanRunJobs())) return;
+  if (stale()) return refuse();
   $("form-msg").textContent = ""; $("form-msg").className = "msg";
-  const secrets = collectSecrets();
+  const secrets = collectSecrets(src);
 
   // The plan's estimate, while the settings launched are that plan and its
   // size is known; none for a plan changed by hand or a listing cut short.
-  const lp = lastPlan.plan;
+  const lp = checked.plan;
   const estimate = lp && !lp.partial && lp.usd != null && settingsArePlan(lp, flavor, rangeGib, inflight)
     ? { usd: fmtEstimate(lp.usd), usdNum: lp.usd } : null;
   startRunView({ ns: userNs, flavor, src, dst, estimate, startEpoch: hubNow() });
