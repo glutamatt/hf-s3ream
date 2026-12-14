@@ -196,6 +196,12 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px r
 .cred input:disabled { cursor: not-allowed; border-style: dashed; border-color: var(--border); background: var(--bg-elev); }
 #form.public .keys-hint { display: none; }
 
+/* The source scheme picks the service: a gs:// source (`#form.gcs`) shows the
+   Cloud Storage texts and hides the AWS-only ones (region, session token). */
+#form.gcs .s3-only, #form:not(.gcs) .gcs-only { display: none; }
+#form.public .cred-hint { display: none; }
+.cred-hint { margin: -6px 0 14px; }
+
 /* Disclosures — the whole "details on demand" system. */
 .disclosure { margin: 4px 0 18px; }
 .disclosure > summary {

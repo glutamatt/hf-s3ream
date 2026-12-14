@@ -51,7 +51,7 @@
       <h2>Copy</h2>
       <div class="field">
         <label for="src">☁️ Source <span class="req">*</span></label>
-        <input id="src" placeholder="s3://bucket/prefix/" spellcheck="false" autocapitalize="off" />
+        <input id="src" placeholder="s3://bucket/prefix/ or gs://bucket/prefix/" spellcheck="false" autocapitalize="off" />
       </div>
       <div class="field">
         <label for="dst">🤗 Destination <span class="req">*</span></label>
@@ -60,28 +60,41 @@
       <!-- Source credentials. The "Public bucket" switch below reads the
            source anonymously instead (--no-sign-request): every .cred input —
            these two and the session token under Advanced — is disabled, so it
-           leaves the tab order and nothing AWS-side reaches the Job. -->
+           leaves the tab order and no credential reaches the Job.
+           The source scheme picks the service: `#form.gcs` (a gs:// source)
+           shows the .gcs-only texts and hides the .s3-only ones. The same two
+           inputs then hold the HMAC key of Cloud Storage. -->
       <div class="row">
-        <div class="field cred"><label for="ak">🔑 AWS access key <span class="req">*</span></label><input id="ak"
+        <div class="field cred"><label for="ak">🔑 <span class="s3-only">AWS access key</span><span
+              class="gcs-only">HMAC access ID</span> <span class="req">*</span></label><input id="ak"
             spellcheck="false" autocapitalize="off" autocomplete="off" /></div>
-        <div class="field cred"><label for="sk">🔑 AWS secret key <span class="req">*</span></label><input id="sk"
+        <div class="field cred"><label for="sk">🔑 <span class="s3-only">AWS secret key</span><span
+              class="gcs-only">HMAC secret</span> <span class="req">*</span></label><input id="sk"
             type="password" spellcheck="false" autocomplete="off" /></div>
       </div>
+      <p class="hint gcs-only cred-hint">Google Cloud Storage: an HMAC key of a service account that has the role
+        Storage Object Viewer on the bucket, made with <code>gcloud storage hmac create SERVICE_ACCOUNT_EMAIL</code>
+        (<a href="https://cloud.google.com/storage/docs/authentication/hmackeys" target="_blank"
+          rel="noopener">HMAC keys</a>).</p>
       <div class="switch-row">
         <input type="checkbox" role="switch" id="public" class="switch" autocomplete="off"
           aria-describedby="public-hint" />
-        <label for="public">Public bucket <span class="sub">— no AWS credentials</span></label>
-        <p id="public-hint" class="hint">S3 requests are sent unsigned (as with <code>aws s3 --no-sign-request</code>),
-          so the source must allow anonymous reads — the <a href="https://registry.opendata.aws/" target="_blank"
-            rel="noopener">AWS Open Data registry</a> lists such buckets. No AWS credentials are sent to the Job.</p>
+        <label for="public">Public bucket <span class="sub">— no <span class="s3-only">AWS credentials</span><span
+              class="gcs-only">HMAC key</span></span></label>
+        <p id="public-hint" class="hint"><span class="s3-only">S3 requests are sent unsigned (as with <code>aws s3
+            --no-sign-request</code>), so the source must allow anonymous reads — the <a
+            href="https://registry.opendata.aws/" target="_blank" rel="noopener">AWS Open Data registry</a> lists such
+          buckets. No AWS credentials are sent to the Job.</span><span class="gcs-only">Cloud Storage requests are sent
+          unsigned, so the bucket must allow anonymous reads (Storage Object Viewer for <code>allUsers</code>). No key
+          is sent to the Job.</span></p>
       </div>
 
       <details class="disclosure adv">
         <summary>Advanced</summary>
         <div class="row">
-          <div class="field cred"><label for="st">AWS session token</label><input id="st" type="password"
+          <div class="field cred s3-only"><label for="st">AWS session token</label><input id="st" type="password"
               spellcheck="false" autocomplete="off" placeholder="(SSO / STS only)" /></div>
-          <div class="field"><label for="region">AWS region</label><input id="region" placeholder="auto-detected"
+          <div class="field s3-only"><label for="region">AWS region</label><input id="region" placeholder="auto-detected"
               spellcheck="false" autocapitalize="off" /></div>
         </div>
         <div class="row-3">
@@ -113,7 +126,7 @@
         <button id="run" class="btn-primary" disabled>▶ Run copy</button>
       </div>
       <div id="form-msg" class="msg"></div>
-      <p class="hint keys-hint">🔒 Your AWS keys never touch a server — they go from your browser straight into the Job&rsquo;s
+      <p class="hint keys-hint">🔒 Your keys never touch a server — they go from your browser straight into the Job&rsquo;s
         encrypted secrets. Prefer a scoped, read-only key.</p>
     </section>
 

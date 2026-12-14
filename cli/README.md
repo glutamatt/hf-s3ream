@@ -46,10 +46,14 @@ The AWS credentials come from the environment (`AWS_ACCESS_KEY_ID`,
 (`AWS_PROFILE`, SSO included). They go to the Jobs as encrypted secrets.
 For a public bucket, pass `--no-sign-request`: no AWS credential is sent.
 
-For a source on Google Cloud Storage, set
-`AWS_ENDPOINT_URL=https://storage.googleapis.com` and give an HMAC key as
-the AWS key: see [the guide](../docs/GUIDE.md#a-source-on-google-cloud-storage).
-`AWS_ENDPOINT_URL` goes to the Jobs too.
+A `gs://` source (Google Cloud Storage) is read with an HMAC key: from
+`CLOUDSDK_STORAGE_GS_XML_ACCESS_KEY_ID` and
+`CLOUDSDK_STORAGE_GS_XML_SECRET_ACCESS_KEY` (gcloud's names), else from the
+gcloud config, else from the AWS variables when the access ID starts with
+`GOOG`. See [the guide](../docs/GUIDE.md#a-source-on-google-cloud-storage).
+
+An `s3://` source on another S3-compatible service: set `AWS_ENDPOINT_URL`.
+It goes to the Jobs too.
 
 Your Hugging Face token comes from `hf auth login` (or `HF_TOKEN`). It must
 be able to write in the namespace of the bucket, and to start Jobs.
@@ -92,7 +96,7 @@ These options go to the `hf-s3ream` binary without change:
 | Option | |
 |---|---|
 | `--exclude GLOB` | Skip the keys that match GLOB (on the full key; repeatable). |
-| `--aws-region REGION` | Region of the source bucket (default: auto-detected). |
+| `--aws-region REGION` | Region of an `s3://` source bucket (default: auto-detected). Refused for a `gs://` source. |
 | `--no-verify` | Skip the destination check after the copy. |
 | `--limit-gib N` | Stop after N GiB (benchmarks). |
 | `--commit-chunk N`, `--commit-gib N` | When the copiers commit. |
@@ -140,6 +144,8 @@ hf s3ream s3://my-bucket/data/ my-org/my-bucket --local --dry-run
   (`docker run -e NAME`): no value is ever on a command line. These variables
   also go to the container when they are set: `AWS_*` (but not `AWS_PROFILE`,
   `AWS_DEFAULT_REGION` and the variables that point to files on this machine),
+  the HMAC key of a `gs://` source (`CLOUDSDK_STORAGE_GS_XML_*`, and then no
+  AWS key),
   `HF_ENDPOINT`, `HF_XET_*`,
   `HF_S3REAM_*`, `COMMIT_CHUNK`, `COMMIT_GIB`, `RUST_LOG`, `RUST_BACKTRACE`.
 - In a terminal, the terminal goes to the container (`-it`): Ctrl-C stops the
@@ -206,7 +212,7 @@ renamed.
 | `account` | `user`, `namespace`, `can_pay` |
 | `bucket` | `bucket`, `exists`, `private`, `created`. Before the dry-run: `exists` false for a bucket the copy will create (`private` then says how). Once you confirm, a second event `created: true` when the copy has created it. |
 | `listing` | `listed`, `bytes` (during the dry-run) |
-| `source` | `files`, `bytes`, `region`, `partial` (the listing was cut short: the figures count the part listed), `listed_in_s` |
+| `source` | `provider` (`s3` or `gcs`), `files`, `bytes`, `region`, `partial` (the listing was cut short: the figures count the part listed), `listed_in_s` |
 | `plan` | `copier_flavor`, `range_gib`, `max_inflight`, `timeout_s`, `planner_flavor`, `copiers`, `wall_s`, `usd`, `commit_bound`, `estimated`, `partial`; when `partial`, `copiers`, `wall_s` and `usd` are null and `min_copiers`, `min_wall_s`, `min_usd` give the figures for the part listed |
 | `started` | `run`, `planner_job`, `namespace`, `url`, `attach`, `stop` |
 | `progress` | `run`, `state`, `ranges`, `done`, `active` (`running` + `scheduling`, as on the HF Jobs page; both `null` from an older image), `failed`, `canceled`, `listing_done`, `files_planned`, `bytes_planned`, `files_copied`, `bytes_copied`, `committed`, `skipped`, `skipped_bytes`, `bytes_done_total`, `files_done_total` (copied or skipped), `mibps`, `files_per_s`, `pct`, `elapsed_s`, `eta_s`, `cost_usd` |
