@@ -117,7 +117,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let (store, bucket_name, prefix) =
         build_s3_store(&cfg.source_s3_url, &region, parts.concurrency)?;
-    info!(bucket = %bucket_name, prefix = %prefix, region = %region, "scanning S3 source (streaming)");
+    info!(bucket = %bucket_name, prefix = %prefix, region = %region, endpoint = source_endpoint().as_deref().unwrap_or("AWS"), "scanning S3 source (streaming)");
 
     let bucket_http = Arc::new(BucketClient::new(
         cfg.hub_endpoint.clone(),
@@ -1192,7 +1192,7 @@ pub async fn plan(cfg: PlanConfig) -> Result<()> {
         cfg.live_progress,
     )
     .with_growth(cfg.max_inflight);
-    info!(bucket = %bucket_name, prefix = %prefix, region = %region, namespace = %namespace, planner_job = ?link.as_ref().map(|l| &l.job_id), "planning: streaming list → ranges → copiers");
+    info!(bucket = %bucket_name, prefix = %prefix, region = %region, endpoint = source_endpoint().as_deref().unwrap_or("AWS"), namespace = %namespace, planner_job = ?link.as_ref().map(|l| &l.job_id), "planning: streaming list → ranges → copiers");
 
     let source = Source {
         url: cfg.source_s3_url.clone(),
@@ -1433,6 +1433,20 @@ pub(crate) fn no_sign_request() -> bool {
         std::env::var("AWS_NO_SIGN_REQUEST").as_deref(),
         Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
     )
+}
+
+/// The env var that points the source at an S3-compatible service instead of
+/// AWS, for example `https://storage.googleapis.com` (Google Cloud Storage).
+/// Both S3 clients read it themselves: aws-sdk-s3 (listing) and object_store
+/// (`from_env`, transfer). The planner forwards it to its copiers.
+pub(crate) const SOURCE_ENDPOINT_ENV: &str = "AWS_ENDPOINT_URL";
+
+/// The S3-compatible endpoint of the source, if one is set (non-empty).
+pub(crate) fn source_endpoint() -> Option<String> {
+    std::env::var(SOURCE_ENDPOINT_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Build the aws-sdk-s3 client used for listing (shared by run + plan): generous
@@ -2239,13 +2253,28 @@ fn parse_s3_url(url: &str) -> Result<(String, String)> {
     Ok((bucket, prefix))
 }
 
+/// The region S3-compatible services accept when the user names none: Google
+/// Cloud Storage, Cloudflare R2 and MinIO all take `us-east-1` in the
+/// signature.
+const CUSTOM_ENDPOINT_DEFAULT_REGION: &str = "us-east-1";
+
+/// The region to use when no probe is needed: the explicit value if given
+/// (and non-empty), else the default region for a custom endpoint. `None`
+/// means: ask AWS where the bucket lives.
+fn region_without_probe(explicit: Option<&str>, endpoint: Option<&str>) -> Option<String> {
+    if let Some(r) = explicit.map(str::trim).filter(|r| !r.is_empty()) {
+        return Some(r.to_string());
+    }
+    endpoint.map(|_| CUSTOM_ENDPOINT_DEFAULT_REGION.to_string())
+}
+
 /// Resolve the region to use: explicit value if given (and non-empty), else
-/// auto-detect from the bucket, else fall back to us-east-1.
+/// the default region when the source is an S3-compatible endpoint (the AWS
+/// probe would ask AWS about a bucket that is not on AWS), else auto-detect
+/// from the bucket, else fall back to us-east-1.
 async fn resolve_region(bucket: &str, explicit: Option<&str>) -> String {
-    if let Some(r) = explicit {
-        if !r.trim().is_empty() {
-            return r.trim().to_string();
-        }
+    if let Some(r) = region_without_probe(explicit, source_endpoint().as_deref()) {
+        return r;
     }
     match detect_bucket_region(bucket).await {
         Ok(r) => {
@@ -2614,6 +2643,30 @@ pub(crate) fn destination_path(prefix: &str, relative_path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_region_wins_then_a_custom_endpoint_skips_the_probe() {
+        let gcs = Some("https://storage.googleapis.com");
+        assert_eq!(
+            region_without_probe(Some("auto"), gcs).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            region_without_probe(Some(" eu-west-1 "), None).as_deref(),
+            Some("eu-west-1")
+        );
+        assert_eq!(
+            region_without_probe(None, gcs).as_deref(),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            region_without_probe(Some("  "), gcs).as_deref(),
+            Some("us-east-1")
+        );
+        // AWS itself: no region given → probe.
+        assert_eq!(region_without_probe(None, None), None);
+        assert_eq!(region_without_probe(Some(""), None), None);
+    }
 
     fn copier(idx: u64, files: u64, bytes: u64, job: Option<&str>, stage: &str) -> Copier {
         Copier {

@@ -9,6 +9,7 @@ This guide follows a copy from its start to its end. You can start a copy from a
 - [Stop a copy](#stop-a-copy)
 - [Run a copy again](#run-a-copy-again)
 - [Your AWS credentials](#your-aws-credentials)
+- [A source on Google Cloud Storage](#a-source-on-google-cloud-storage)
 - [Limits](#limits)
 
 ## Before you start
@@ -121,6 +122,25 @@ The copy only reads the source. It needs `s3:ListBucket` on the bucket, limited 
 With this policy, **write the source with a `/` at the end**: `s3://my-bucket/my/prefix/`. Without it, the listing asks for the prefix `my/prefix`. The condition `my/prefix/*` does not allow this prefix, so the copy fails with `AccessDenied` on `s3:ListBucket`.
 
 You need nothing else. The tool still finds the region: S3 sends the region of the bucket, even when it refuses the request. A public source needs no policy at all: switch on **Public bucket** (or pass `--no-sign-request`).
+
+## A source on Google Cloud Storage
+
+Google Cloud Storage has an [XML API that works like S3](https://cloud.google.com/storage/docs/interoperability). The tool reads it when `AWS_ENDPOINT_URL` points to it. Use an HMAC key of Cloud Storage as the AWS key:
+
+```
+export AWS_ENDPOINT_URL=https://storage.googleapis.com
+export AWS_ACCESS_KEY_ID=<HMAC access ID>
+export AWS_SECRET_ACCESS_KEY=<HMAC secret>
+hf s3ream s3://my-gcs-bucket/my/prefix/ hf://buckets/my-org/my-bucket --dry-run
+```
+
+- Write the source with `s3://`, not `gs://`.
+- Create the [HMAC key](https://cloud.google.com/storage/docs/authentication/hmackeys) for a service account that can only read the bucket (role **Storage Object Viewer**).
+- `AWS_ENDPOINT_URL` goes to the Jobs (the dry-run, the planner and its copiers), and to the container with `--local`. With it, the tool does not ask AWS for the region of the bucket: it signs with `us-east-1`, which Cloud Storage accepts. Pass `--aws-region` if a service needs another value.
+- A public bucket: pass `--no-sign-request`, as for S3.
+- The Space has no field for the endpoint: use `hf s3ream`.
+- An object stored with `Content-Encoding: gzip`: Cloud Storage sends it [decompressed](https://cloud.google.com/storage/docs/transcoding), without its size, and ignores the byte range. The copy of this file fails after its retries: it is not copied with wrong content.
+- Google bills the data that leaves Google Cloud to the owner of the bucket (see [Cloud Storage pricing](https://cloud.google.com/storage/pricing)).
 
 ## Limits
 

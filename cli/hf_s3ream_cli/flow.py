@@ -25,6 +25,8 @@ from .events import Exit, Fail
 
 VERSION = IMAGE.rsplit(":", 1)[-1]
 RUST_LOG = "hf_s3ream=info,xet_data=warn,xet_client=warn"
+# The S3-compatible endpoint of the source, as the binary reads it (src/sync.rs).
+ENDPOINT_ENV = "AWS_ENDPOINT_URL"
 # The dry-run Job stops listing after DRY_RUN_LIST_S and sizes the copy from
 # what it listed (`partial` plan: a very large source, the planner lists it
 # in full). Its timeout leaves room for scheduling, the image pull and the
@@ -55,6 +57,9 @@ class Options:
     extra: tuple[str, ...] = field(default_factory=tuple)
     # The Jobs' log filter: the dry-run's and the planner's, which passes it on to its copiers.
     rust_log: str = RUST_LOG
+    # An S3-compatible source (AWS_ENDPOINT_URL, e.g. Google Cloud Storage): the
+    # dry-run and the planner read it, and the planner passes it on to its copiers.
+    endpoint: str | None = None
 
     def overrides(self) -> dict:
         o = {
@@ -213,10 +218,13 @@ class Session:
         command = ["hf-s3ream", o.source, o.dest, *args, *o.extra]
         if o.anonymous:
             command.append("--no-sign-request")
+        env = {"RUST_LOG": o.rust_log}
+        if o.endpoint:
+            env[ENDPOINT_ENV] = o.endpoint
         return self.api.run_job(
             image=o.image,
             command=command,
-            env={"RUST_LOG": o.rust_log},
+            env=env,
             secrets=secrets,
             flavor=flavor,
             timeout=timeout_s,

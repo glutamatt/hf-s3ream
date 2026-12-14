@@ -46,6 +46,11 @@ The AWS credentials come from the environment (`AWS_ACCESS_KEY_ID`,
 (`AWS_PROFILE`, SSO included). They go to the Jobs as encrypted secrets.
 For a public bucket, pass `--no-sign-request`: no AWS credential is sent.
 
+For a source on Google Cloud Storage, set
+`AWS_ENDPOINT_URL=https://storage.googleapis.com` and give an HMAC key as
+the AWS key: see [the guide](../docs/GUIDE.md#a-source-on-google-cloud-storage).
+`AWS_ENDPOINT_URL` goes to the Jobs too.
+
 Your Hugging Face token comes from `hf auth login` (or `HF_TOKEN`). It must
 be able to write in the namespace of the bucket, and to start Jobs.
 

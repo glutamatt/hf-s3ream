@@ -393,6 +393,11 @@ fn copier_env() -> BTreeMap<String, String> {
         m.insert("AWS_NO_SIGN_REQUEST".to_string(), "1".to_string());
         m.insert("AWS_SKIP_SIGNATURE".to_string(), "true".to_string());
     }
+    // An S3-compatible source (Google Cloud Storage, …): without it the
+    // copiers would read AWS.
+    if let Some(endpoint) = sync::source_endpoint() {
+        m.insert(sync::SOURCE_ENDPOINT_ENV.to_string(), endpoint);
+    }
     m
 }
 
